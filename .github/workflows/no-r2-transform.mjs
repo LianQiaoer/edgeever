@@ -39,6 +39,43 @@ patch(
   "run-wrangler r2 strip",
   (s) => s.includes('const r2Section = config.indexOf("[[r2_buckets]]")'),
   (s) => {
+    const stripLines = [
+      "// Self-hosted deployments without an R2 bucket must not publish an R2 binding.",
+      "// Strip the [[r2_buckets]] block before Wrangler reads the generated config so",
+      "// deploy never references a bucket that does not exist in the account",
+      "// (Cloudflare error 10042). D1-backed notes keep working; R2-backed attachments",
+      "// fall back to the storage adapter's unavailable store.",
+      'const r2Section = config.indexOf("[[r2_buckets]]");',
+      "if (r2Section !== -1) {",
+      '  const nextSection = config.indexOf(String.fromCharCode(10) + "[", r2Section + "[[r2_buckets]]".length);',
+      "  config = nextSection === -1",
+      "    ? config.slice(0, r2Section).trimEnd()",
+      "    : config.slice(0, r2Section) + config.slice(nextSection + 1);",
+      "}",
+    ];
+
+    // Upstream v2.31+ always writes and uses the generated config, so there is
+    // no configPath switch left to patch. Insert the strip right before the
+    // single write of the generated config instead.
+    const currentAnchor = [
+      ");",
+      "writeFileSync(generatedConfigPath, config);",
+      "",
+      'const isDryRun = wranglerArgs.includes("--dry-run") || wranglerArgs.includes("--dry-run=true");',
+    ].join(NL);
+    if (s.includes(currentAnchor)) {
+      const currentStrip = [
+        ");",
+        "",
+        ...stripLines,
+        "writeFileSync(generatedConfigPath, config);",
+        "",
+        'const isDryRun = wranglerArgs.includes("--dry-run") || wranglerArgs.includes("--dry-run=true");',
+      ].join(NL);
+      return s.replace(currentAnchor, currentStrip);
+    }
+
+    // Legacy upstream (<= v2.30): force the generated config, then strip.
     const anchor = "const configPath = changed ? generatedConfigPath : baseConfigPath;";
     if (!s.includes(anchor)) throw new Error("[no-r2] run-wrangler configPath anchor missing");
     let out = s.replace(anchor, "const configPath = generatedConfigPath;");
@@ -53,18 +90,7 @@ patch(
       "writeFileSync(generatedConfigPath, config);",
       "}",
       "",
-      "// Self-hosted deployments without an R2 bucket must not publish an R2 binding.",
-      "// Strip the [[r2_buckets]] block before Wrangler reads the generated config so",
-      "// deploy never references a bucket that does not exist in the account",
-      "// (Cloudflare error 10042). D1-backed notes keep working; R2-backed attachments",
-      "// fall back to the storage adapter's unavailable store.",
-      'const r2Section = config.indexOf("[[r2_buckets]]");',
-      "if (r2Section !== -1) {",
-      '  const nextSection = config.indexOf(String.fromCharCode(10) + "[", r2Section + "[[r2_buckets]]".length);',
-      "  config = nextSection === -1",
-      "    ? config.slice(0, r2Section).trimEnd()",
-      "    : config.slice(0, r2Section) + config.slice(nextSection + 1);",
-      "}",
+      ...stripLines,
       "writeFileSync(generatedConfigPath, config);",
       "",
       "const captureDeploymentTargets = isDeployCommand && shouldCaptureDeploymentTargets();",
