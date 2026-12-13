@@ -1,7 +1,9 @@
-use rusqlite::Connection;
+use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 use crate::note_summary::note_list_metadata;
+use crate::sync::resolve_active_notebook_id;
 use crate::{
     bool_param, content_hash, enqueue_change, markdown_doc, memo_remap_base_key, now_id,
     resolve_remapped_memo_base, string_param, tags_from_json,
@@ -31,6 +33,24 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(summary)
 }
 
+fn memo_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let tags: String = row.get("tags_json")?;
+    let source_ids: String = row.get("source_memo_ids")?;
+    let content_json: String = row.get("content_json")?;
+    Ok(json!({
+        "id": row.get::<_, String>("id")?, "notebookId": row.get::<_, String>("notebook_id")?,
+        "title": row.get::<_, Option<String>>("title")?, "excerpt": row.get::<_, String>("excerpt")?,
+        "tags": tags_from_json(&tags), "isPinned": row.get::<_, i64>("is_pinned")? != 0,
+        "isArchived": row.get::<_, i64>("is_archived")? != 0, "isDeleted": row.get::<_, i64>("is_deleted")? != 0,
+        "revision": row.get::<_, i64>("revision")?, "sharedTableRevision": row.get::<_, Option<i64>>("shared_table_revision")?, "createdAt": row.get::<_, String>("created_at")?,
+        "updatedAt": row.get::<_, String>("updated_at")?, "deletedAt": row.get::<_, Option<String>>("deleted_at")?,
+        "contentJson": serde_json::from_str::<Value>(&content_json).unwrap_or_else(|_| json!({"type":"doc","content":[]})),
+        "contentMarkdown": row.get::<_, String>("content_markdown")?, "contentText": row.get::<_, String>("content_text")?,
+        "contentHash": row.get::<_, String>("content_hash")?, "sourceMemoIds": tags_from_json(&source_ids),
+        "mergeSourceCount": row.get::<_, i64>("merge_source_count")?, "mergedIntoMemoId": row.get::<_, Option<String>>("merged_into_memo_id")?,
+    }))
+}
+
 pub(crate) fn memo_value(
     database: &Connection,
     memo_id: &str,
@@ -39,27 +59,39 @@ pub(crate) fn memo_value(
     let mut statement = database.prepare(
         "SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned, m.is_archived, m.is_deleted,
                 m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id, m.created_at, m.updated_at, m.deleted_at,
-                c.content_json, c.content_markdown, c.content_text, c.content_hash, c.revision
+                c.content_json, c.content_markdown, c.content_text, c.content_hash, c.revision, c.shared_table_revision
            FROM memos m JOIN memo_contents c ON c.memo_id = m.id
           WHERE m.id = ?1 AND (?2 OR m.is_deleted = 0)",
     ).map_err(|e| e.to_string())?;
-    statement.query_row(rusqlite::params![memo_id, include_deleted as i64], |row| {
-        let tags: String = row.get("tags_json")?;
-        let source_ids: String = row.get("source_memo_ids")?;
-        let content_json: String = row.get("content_json")?;
-        Ok(json!({
-            "id": row.get::<_, String>("id")?, "notebookId": row.get::<_, String>("notebook_id")?,
-            "title": row.get::<_, Option<String>>("title")?, "excerpt": row.get::<_, String>("excerpt")?,
-            "tags": tags_from_json(&tags), "isPinned": row.get::<_, i64>("is_pinned")? != 0,
-            "isArchived": row.get::<_, i64>("is_archived")? != 0, "isDeleted": row.get::<_, i64>("is_deleted")? != 0,
-            "revision": row.get::<_, i64>("revision")?, "createdAt": row.get::<_, String>("created_at")?,
-            "updatedAt": row.get::<_, String>("updated_at")?, "deletedAt": row.get::<_, Option<String>>("deleted_at")?,
-            "contentJson": serde_json::from_str::<Value>(&content_json).unwrap_or_else(|_| json!({"type":"doc","content":[]})),
-            "contentMarkdown": row.get::<_, String>("content_markdown")?, "contentText": row.get::<_, String>("content_text")?,
-            "contentHash": row.get::<_, String>("content_hash")?, "sourceMemoIds": tags_from_json(&source_ids),
-            "mergeSourceCount": row.get::<_, i64>("merge_source_count")?, "mergedIntoMemoId": row.get::<_, Option<String>>("merged_into_memo_id")?,
-        }))
-    }).map_err(|e| e.to_string())
+    statement
+        .query_row(
+            rusqlite::params![memo_id, include_deleted as i64],
+            memo_from_row,
+        )
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn list_todo_memos(database: &Connection) -> Result<Value, String> {
+    let mut statement = database
+        .prepare(
+            r#"SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned, m.is_archived, m.is_deleted,
+                      m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id, m.created_at, m.updated_at, m.deleted_at,
+                      c.content_json, c.content_markdown, c.content_text, c.content_hash, c.revision, c.shared_table_revision
+                 FROM memos m JOIN memo_contents c ON c.memo_id = m.id
+                WHERE m.is_deleted = 0
+                  AND (
+                      instr(c.content_json, '"taskItem"') > 0
+                      OR instr(c.content_markdown, '[ ]') > 0
+                      OR instr(lower(c.content_markdown), '[x]') > 0
+                  )
+                ORDER BY m.updated_at DESC, m.id DESC"#,
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map([], memo_from_row)
+        .map_err(|e| e.to_string())?;
+    let memos: Result<Vec<_>, _> = rows.collect();
+    Ok(json!({ "memos": memos.map_err(|e| e.to_string())? }))
 }
 
 fn insert_revision(
@@ -282,6 +314,17 @@ pub(crate) fn merge_memos(database: &Connection, params: &Value) -> Result<Value
     if ids.len() < 2 {
         return Err("At least two memos are required to merge".to_owned());
     }
+    let prepared = params.get("preparedContent");
+    let snapshots = match prepared {
+        Some(content) => Some(
+            content
+                .get("sources")
+                .and_then(Value::as_array)
+                .filter(|sources| sources.len() == ids.len())
+                .ok_or_else(|| "Missing source snapshots for merge".to_owned())?,
+        ),
+        None => None,
+    };
     let target_notebook = params
         .get("notebookId")
         .and_then(Value::as_str)
@@ -290,18 +333,55 @@ pub(crate) fn merge_memos(database: &Connection, params: &Value) -> Result<Value
     let mut titles = Vec::new();
     let mut markdowns = Vec::new();
     let mut tags = Vec::<String>::new();
-    for id in &ids {
-        let row = database.query_row("SELECT m.title, m.notebook_id, c.content_markdown, m.tags_json, c.content_text, c.content_json FROM memos m JOIN memo_contents c ON c.memo_id = m.id WHERE m.id = ?1 AND m.is_deleted = 0", [id], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?))).map_err(|e| e.to_string())?;
-        if first_notebook_id.is_none() {
-            first_notebook_id = Some(row.1);
+    let tx = database
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    for (index, id) in ids.iter().enumerate() {
+        let (title, notebook_id, markdown, tags_json, content_text, content_json, revision, hash) =
+            tx.query_row(
+                "SELECT m.title, m.notebook_id, c.content_markdown, m.tags_json,
+                        c.content_text, c.content_json, c.revision, c.content_hash
+                   FROM memos m JOIN memo_contents c ON c.memo_id = m.id
+                  WHERE m.id = ?1 AND m.is_deleted = 0",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        if let Some(snapshots) = snapshots {
+            let snapshot = &snapshots[index];
+            if snapshot.get("id").and_then(Value::as_str) != Some(id.as_str())
+                || snapshot.get("revision").and_then(Value::as_i64) != Some(revision)
+                || snapshot.get("contentHash").and_then(Value::as_str) != Some(hash.as_str())
+            {
+                return Err("A source note changed while merging. Please try again.".to_owned());
+            }
+        } else {
+            markdowns.push(resolve_sidecar_merge_markdown(
+                &markdown,
+                &content_text,
+                &content_json,
+            )?);
         }
-        if let Some(title) = row.0 {
+        if first_notebook_id.is_none() {
+            first_notebook_id = Some(notebook_id);
+        }
+        if let Some(title) = title {
             if !title.trim().is_empty() {
                 titles.push(title);
             }
         }
-        markdowns.push(resolve_sidecar_merge_markdown(&row.2, &row.4, &row.5)?);
-        let memo_tags: Vec<String> = serde_json::from_str(&row.3).unwrap_or_default();
+        let memo_tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
         tags.extend(memo_tags);
     }
     let notebook_id = target_notebook.or(first_notebook_id).unwrap_or_default();
@@ -317,44 +397,62 @@ pub(crate) fn merge_memos(database: &Connection, params: &Value) -> Result<Value
         .unwrap_or_default();
     tags.sort();
     tags.dedup();
-    let markdown = markdowns.join("\n\n<!-- edgeever:merge-divider -->\n\n---\n\n");
-    let mut content = Vec::new();
-    for (index, section) in markdowns.iter().enumerate() {
-        if index > 0 {
-            content.push(json!({ "type": "edgeeverMergeDivider" }));
+    let (content_json_text, markdown, content_text) = if let Some(prepared) = prepared {
+        let doc = prepared
+            .get("contentJson")
+            .filter(|doc| {
+                doc.get("type").and_then(Value::as_str) == Some("doc")
+                    && doc
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|nodes| !nodes.is_empty())
+            })
+            .ok_or_else(|| "Invalid prepared merge document".to_owned())?;
+        (
+            doc.to_string(),
+            string_param(prepared, "contentMarkdown")?,
+            string_param(prepared, "contentText")?,
+        )
+    } else {
+        let markdown = markdowns.join("\n\n<!-- edgeever:merge-divider -->\n\n---\n\n");
+        let mut content = Vec::new();
+        for (index, section) in markdowns.iter().enumerate() {
+            if index > 0 {
+                content.push(json!({ "type": "edgeeverMergeDivider" }));
+            }
+            if let Some(nodes) = markdown_doc(section)
+                .get("content")
+                .and_then(Value::as_array)
+            {
+                content.extend(nodes.iter().cloned());
+            }
         }
-        if let Some(nodes) = markdown_doc(section)
-            .get("content")
-            .and_then(Value::as_array)
-        {
-            content.extend(nodes.iter().cloned());
-        }
-    }
-    let content_json = json!({ "type": "doc", "content": content });
-    let content_json_text = content_json.to_string();
-    let content_text = markdowns
-        .iter()
-        .flat_map(|section| section.lines())
-        .collect::<Vec<_>>()
-        .join(" ");
+        let content_text = markdowns
+            .iter()
+            .flat_map(|section| section.lines())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (
+            json!({ "type": "doc", "content": content }).to_string(),
+            markdown,
+            content_text,
+        )
+    };
     let id = now_id("memo_local");
     let source_ids = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
-    let tx = database
-        .unchecked_transaction()
-        .map_err(|e| e.to_string())?;
     tx.execute("INSERT INTO memos (id, notebook_id, title, excerpt, tags_json, source_memo_ids, merge_source_count, created_by, updated_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'desktop', 'desktop')", rusqlite::params![id, notebook_id, if title.is_empty() { None } else { Some(title.clone()) }, content_text.chars().take(180).collect::<String>(), serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_owned()), source_ids, ids.len() as i64]).map_err(|e| e.to_string())?;
     tx.execute("INSERT INTO memo_contents (memo_id, content_json, content_markdown, content_text, content_hash) VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![id, content_json_text, markdown, content_text, content_hash(&markdown, &content_json_text)]).map_err(|e| e.to_string())?;
     for source_id in &ids {
         tx.execute("UPDATE memos SET is_deleted = 1, deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), merged_into_memo_id = ?1, merged_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?2", rusqlite::params![id, source_id]).map_err(|e| e.to_string())?;
         tx.execute("UPDATE resources SET original_memo_id = COALESCE(original_memo_id, memo_id), memo_id = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE memo_id = ?2", rusqlite::params![id, source_id]).map_err(|e| e.to_string())?;
     }
-    tx.commit().map_err(|e| e.to_string())?;
     enqueue_change(
-        database,
+        &tx,
         "memo.merge",
         &id,
         &json!({ "memoIds": ids, "notebookId": notebook_id, "title": title, "temporaryId": id }),
     )?;
+    tx.commit().map_err(|e| e.to_string())?;
     memo_value(database, &id, true).map(|memo| json!({ "memo": memo }))
 }
 
@@ -413,6 +511,226 @@ fn sidecar_doc_has_non_text_content(value: &Value) -> bool {
         .is_some_and(|children| children.iter().any(sidecar_doc_has_non_text_content))
 }
 
+const HAYSTACK_SQL: &str = "lower(COALESCE(NULLIF(m.title, ''), '无标题笔记') || ' ' || m.excerpt || ' ' || c.content_text || ' ' || m.tags_json)";
+
+struct MemoSearchPlan {
+    strict_tokens: Vec<String>,
+    relaxed_groups: Vec<Vec<String>>,
+    coverage_terms: Vec<String>,
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B73F
+            | 0x2B740..=0x2B81F
+            | 0x2B820..=0x2CEAF
+            | 0x2CEB0..=0x2EBEF
+            | 0x30000..=0x3134F
+    )
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn dedup_tokens(tokens: impl IntoIterator<Item = String>, limit: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in tokens {
+        let normalized = raw.trim().to_lowercase();
+        if normalized.is_empty() || !seen.insert(normalized.clone()) {
+            continue;
+        }
+        out.push(normalized);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+fn dedup_groups(groups: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for group in groups {
+        let clean = dedup_tokens(group, 8);
+        if clean.is_empty() {
+            continue;
+        }
+        let key = clean.join("\0");
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(clean);
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
+fn fallback_search_plan(raw_query: &str) -> Option<MemoSearchPlan> {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Split into contiguous word chunks, separating CJK runs from non-CJK alphanumeric runs.
+    let mut parts: Vec<(String, bool)> = Vec::new();
+    let mut current = String::new();
+    let mut current_cjk: Option<bool> = None;
+
+    for ch in trimmed.chars() {
+        if !is_word_char(ch) {
+            if !current.is_empty() {
+                parts.push((std::mem::take(&mut current), current_cjk.unwrap_or(false)));
+                current_cjk = None;
+            }
+            continue;
+        }
+        let cjk = is_cjk_char(ch);
+        if let Some(prev_cjk) = current_cjk {
+            if prev_cjk != cjk {
+                parts.push((std::mem::take(&mut current), prev_cjk));
+            }
+        }
+        current.push(ch);
+        current_cjk = Some(cjk);
+    }
+    if !current.is_empty() {
+        parts.push((current, current_cjk.unwrap_or(false)));
+    }
+
+    let strict_tokens = dedup_tokens(parts.iter().map(|(part, _)| part.clone()), 16);
+    if strict_tokens.is_empty() {
+        let literal = trimmed.to_lowercase();
+        return Some(MemoSearchPlan {
+            strict_tokens: vec![literal.clone()],
+            relaxed_groups: Vec::new(),
+            coverage_terms: vec![literal],
+        });
+    }
+
+    let mut relaxed_groups = Vec::new();
+    let mut coverage_terms = strict_tokens.clone();
+
+    if strict_tokens.len() > 1 {
+        relaxed_groups = strict_tokens
+            .iter()
+            .map(|token| vec![token.clone()])
+            .collect();
+    } else if parts.len() == 1 && parts[0].1 {
+        let chars: Vec<char> = strict_tokens[0].chars().collect();
+        if chars.len() >= 3 {
+            let mut bigrams = Vec::new();
+            for pair in chars.windows(2) {
+                bigrams.push(pair.iter().collect::<String>());
+            }
+            let uniq_bigrams = dedup_tokens(bigrams, 12);
+            if uniq_bigrams.len() > 1 {
+                relaxed_groups = uniq_bigrams.iter().map(|b| vec![b.clone()]).collect();
+                coverage_terms = uniq_bigrams;
+            }
+        }
+    }
+
+    let relaxed_groups = dedup_groups(relaxed_groups);
+    let is_redundant = relaxed_groups.is_empty()
+        || (relaxed_groups.len() == 1
+            && relaxed_groups[0].len() == strict_tokens.len()
+            && relaxed_groups[0].iter().all(|t| strict_tokens.contains(t)));
+
+    Some(MemoSearchPlan {
+        strict_tokens,
+        relaxed_groups: if is_redundant {
+            Vec::new()
+        } else {
+            relaxed_groups
+        },
+        coverage_terms: dedup_tokens(coverage_terms, 12),
+    })
+}
+
+fn parse_search_plan(params: &Value, q: &str) -> Option<MemoSearchPlan> {
+    if q.trim().is_empty() {
+        return None;
+    }
+
+    if let Some(plan) = params.get("searchPlan").and_then(Value::as_object) {
+        let strict_tokens = plan
+            .get("strictTokens")
+            .and_then(Value::as_array)
+            .map(|items| {
+                dedup_tokens(
+                    items.iter().filter_map(Value::as_str).map(str::to_owned),
+                    16,
+                )
+            })
+            .unwrap_or_default();
+
+        if !strict_tokens.is_empty() {
+            let raw_relaxed = plan
+                .get("relaxedGroups")
+                .and_then(Value::as_array)
+                .map(|groups| {
+                    groups
+                        .iter()
+                        .filter_map(Value::as_array)
+                        .map(|group| {
+                            group
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let relaxed_groups = dedup_groups(raw_relaxed);
+            let is_redundant = relaxed_groups.is_empty()
+                || (relaxed_groups.len() == 1
+                    && relaxed_groups[0].len() == strict_tokens.len()
+                    && relaxed_groups[0].iter().all(|t| strict_tokens.contains(t)));
+
+            let parsed_coverage = plan
+                .get("coverageTerms")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    dedup_tokens(
+                        items.iter().filter_map(Value::as_str).map(str::to_owned),
+                        12,
+                    )
+                })
+                .unwrap_or_default();
+            let coverage_terms = if parsed_coverage.is_empty() {
+                strict_tokens.iter().take(12).cloned().collect()
+            } else {
+                parsed_coverage
+            };
+
+            return Some(MemoSearchPlan {
+                strict_tokens,
+                relaxed_groups: if is_redundant {
+                    Vec::new()
+                } else {
+                    relaxed_groups
+                },
+                coverage_terms,
+            });
+        }
+    }
+
+    fallback_search_plan(q)
+}
+
 pub(crate) fn list_memos(database: &Connection, params: &Value) -> Result<Value, String> {
     let trash = bool_param(params, "trash", false);
     let q = params
@@ -421,6 +739,7 @@ pub(crate) fn list_memos(database: &Connection, params: &Value) -> Result<Value,
         .unwrap_or("")
         .trim()
         .to_owned();
+    let search_plan = parse_search_plan(params, &q);
     let notebook_ids = params
         .get("notebookIds")
         .and_then(Value::as_array)
@@ -447,16 +766,19 @@ pub(crate) fn list_memos(database: &Connection, params: &Value) -> Result<Value,
         Some("untagged") => " AND json_array_length(m.tags_json) = 0",
         _ => "",
     };
+    let pinned_order = if trash { "" } else { "m.is_pinned DESC, " };
     let order = match params.get("sort").and_then(Value::as_str) {
+        Some("updated-asc") => "m.updated_at ASC, m.id ASC",
         Some("created-desc") => "m.created_at DESC, m.id DESC",
+        Some("created-asc") => "m.created_at ASC, m.id ASC",
         Some("title-asc") => {
-            "COALESCE(m.title, m.excerpt) COLLATE NOCASE ASC, m.updated_at DESC, m.id DESC"
+            "(SELECT sort_key FROM memo_title_keys WHERE id=m.id) ASC, m.updated_at DESC, m.id DESC"
         }
         Some("title-desc") => {
-            "COALESCE(m.title, m.excerpt) COLLATE NOCASE DESC, m.updated_at DESC, m.id DESC"
+            "(SELECT sort_key FROM memo_title_keys WHERE id=m.id) DESC, m.updated_at DESC, m.id DESC"
         }
         _ if trash => "m.deleted_at DESC, m.id DESC",
-        _ => "m.is_pinned DESC, m.updated_at DESC, m.id DESC",
+        _ => "m.updated_at DESC, m.id DESC",
     };
     let limit = params
         .get("limit")
@@ -468,47 +790,136 @@ pub(crate) fn list_memos(database: &Connection, params: &Value) -> Result<Value,
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .max(0);
-    let where_clause = format!(
-        "m.is_deleted = ?1 AND (?2 = '' OR lower(COALESCE(NULLIF(m.title, ''), '无标题笔记') || ' ' || m.excerpt || ' ' || c.content_text || ' ' || m.tags_json) LIKE '%' || lower(?2) || '%')
-            AND (?3 IS NULL OR m.notebook_id = ?3)
-            AND (?4 = '[]' OR m.notebook_id IN (SELECT value FROM json_each(?4)))
-            AND (?5 = '' OR EXISTS (
+
+    let base_where = format!(
+        "m.is_deleted = ?
+            AND (? IS NULL OR m.notebook_id = ?)
+            AND (? = '[]' OR m.notebook_id IN (SELECT value FROM json_each(?)))
+            AND (? = '' OR EXISTS (
                 SELECT 1 FROM json_each(m.tags_json) AS memo_tag
-                WHERE LOWER(TRIM(CAST(memo_tag.value AS TEXT))) = LOWER(?5)
+                WHERE LOWER(TRIM(CAST(memo_tag.value AS TEXT))) = LOWER(?)
             )){filter}"
     );
-    let query = format!("SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned, m.is_archived, m.is_deleted,
-                c.revision, m.created_at, m.updated_at, m.deleted_at, c.content_markdown
-           FROM memos m JOIN memo_contents c ON c.memo_id = m.id
-          WHERE {where_clause}
-          ORDER BY {order} LIMIT ?6 OFFSET ?7");
-    let mut statement = database.prepare(&query).map_err(|e| e.to_string())?;
-    let rows = statement
-        .query_map(
-            rusqlite::params![
-                trash as i64,
-                q,
-                notebook_id,
-                notebook_ids_json,
-                tag,
-                limit,
-                offset
-            ],
-            summary_from_row,
-        )
-        .map_err(|e| e.to_string())?;
-    let memos: Result<Vec<_>, _> = rows.collect();
-    let count_query = format!(
-        "SELECT COUNT(*) FROM memos m JOIN memo_contents c ON c.memo_id = m.id WHERE {where_clause}"
-    );
-    let total: i64 = database
-        .query_row(
-            &count_query,
-            rusqlite::params![trash as i64, q, notebook_id, notebook_ids_json, tag],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    let memos = memos.map_err(|e| e.to_string())?;
+    let base_binds = || -> Vec<SqlValue> {
+        let nb = notebook_id
+            .map(|id| SqlValue::Text(id.to_owned()))
+            .unwrap_or(SqlValue::Null);
+        vec![
+            SqlValue::Integer(trash as i64),
+            nb.clone(),
+            nb,
+            SqlValue::Text(notebook_ids_json.clone()),
+            SqlValue::Text(notebook_ids_json.clone()),
+            SqlValue::Text(tag.clone()),
+            SqlValue::Text(tag.clone()),
+        ]
+    };
+
+    let execute_query = |search_where: Option<&str>,
+                         search_binds: &[String],
+                         coverage_terms: Option<&[String]>|
+     -> Result<(i64, Vec<Value>), String> {
+        let full_where = match search_where {
+            Some(clause) => format!("{base_where} AND ({clause})"),
+            None => base_where.clone(),
+        };
+
+        let mut count_params = base_binds();
+        for token in search_binds {
+            count_params.push(SqlValue::Text(token.clone()));
+        }
+        let count_query = format!(
+            "SELECT COUNT(*) FROM memos m JOIN memo_contents c ON c.memo_id = m.id WHERE {full_where}"
+        );
+        let total: i64 = database
+            .query_row(&count_query, params_from_iter(count_params), |row| {
+                row.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+        if total == 0 {
+            return Ok((0, Vec::new()));
+        }
+
+        let mut list_params = base_binds();
+        for token in search_binds {
+            list_params.push(SqlValue::Text(token.clone()));
+        }
+        let coverage_order = match coverage_terms {
+            Some(terms) if !terms.is_empty() => {
+                let expr = terms
+                    .iter()
+                    .map(|_| format!("CASE WHEN instr({HAYSTACK_SQL}, ?) > 0 THEN 1 ELSE 0 END"))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                for term in terms {
+                    list_params.push(SqlValue::Text(term.clone()));
+                }
+                format!("({expr}) DESC, ")
+            }
+            _ => String::new(),
+        };
+        list_params.push(SqlValue::Integer(limit));
+        list_params.push(SqlValue::Integer(offset));
+
+        let query = format!(
+            "SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned, m.is_archived, m.is_deleted,
+                    c.revision, m.created_at, m.updated_at, m.deleted_at, c.content_markdown
+               FROM memos m JOIN memo_contents c ON c.memo_id = m.id
+              WHERE {full_where}
+              ORDER BY {coverage_order}{pinned_order}{order} LIMIT ? OFFSET ?"
+        );
+        let mut statement = database.prepare(&query).map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map(params_from_iter(list_params), summary_from_row)
+            .map_err(|e| e.to_string())?;
+        let memos: Result<Vec<_>, _> = rows.collect();
+        Ok((total, memos.map_err(|e| e.to_string())?))
+    };
+
+    let (total, memos) = match search_plan {
+        None => execute_query(None, &[], None)?,
+        Some(plan) => {
+            let strict_clause = plan
+                .strict_tokens
+                .iter()
+                .map(|_| format!("instr({HAYSTACK_SQL}, ?) > 0"))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let (strict_total, strict_memos) =
+                execute_query(Some(&strict_clause), &plan.strict_tokens, None)?;
+
+            if strict_total > 0 || plan.relaxed_groups.is_empty() {
+                (strict_total, strict_memos)
+            } else {
+                let mut relaxed_binds = Vec::new();
+                let group_clauses = plan
+                    .relaxed_groups
+                    .iter()
+                    .map(|group| {
+                        let terms = group
+                            .iter()
+                            .map(|token| {
+                                relaxed_binds.push(token.clone());
+                                format!("instr({HAYSTACK_SQL}, ?) > 0")
+                            })
+                            .collect::<Vec<_>>();
+                        if terms.len() == 1 {
+                            terms[0].clone()
+                        } else {
+                            format!("({})", terms.join(" AND "))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                execute_query(
+                    Some(&group_clauses),
+                    &relaxed_binds,
+                    Some(&plan.coverage_terms),
+                )?
+            }
+        }
+    };
+
     let next_cursor = if offset + (memos.len() as i64) < total {
         Some((offset + memos.len() as i64).to_string())
     } else {
@@ -662,12 +1073,13 @@ pub(crate) fn update_memo(database: &Connection, params: &Value) -> Result<Value
     // local autosaves. Advancing it here makes several saves on one device
     // look newer than the cloud and produces a false revision conflict once
     // the coalesced outbox item is synced.
-    tx.execute("UPDATE memo_contents SET content_json = ?2, content_markdown = ?3, content_text = ?4, content_hash = ?5, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE memo_id = ?1", rusqlite::params![memo_id, content_json_text, markdown, text, hash]).map_err(|e| e.to_string())?;
+    tx.execute("UPDATE memo_contents SET content_json = ?2, content_markdown = ?3, content_text = ?4, content_hash = ?5, shared_table_revision = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE memo_id = ?1", rusqlite::params![memo_id, content_json_text, markdown, text, hash]).map_err(|e| e.to_string())?;
     let payload = json!({
         "memoId": memo_id, "expectedRevision": expected_revision,
         "expectedContentHash": expected_content_hash,
         "title": params.get("title").and_then(Value::as_str).unwrap_or(""),
-        "contentJson": content_json, "contentMarkdown": markdown, "tags": tags
+        "contentJson": content_json, "contentMarkdown": markdown, "tags": tags,
+        "tableBase": params.get("tableBase")
     });
     // Plugin edits commit the memo, history and outbox together. Ordinary editor
     // writes retain their established behavior.
@@ -742,16 +1154,25 @@ pub(crate) fn delete_memo(database: &Connection, params: &Value) -> Result<Value
 
 pub(crate) fn restore_memo(database: &Connection, params: &Value) -> Result<Value, String> {
     let memo_id = string_param(params, "memoId")?;
-    let changed = database.execute("UPDATE memos SET is_deleted = 0, deleted_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?1", [&memo_id]).map_err(|e| e.to_string())?;
-    if changed == 0 {
-        return Err(format!("Memo not found: {memo_id}"));
-    }
-    enqueue_change(
-        database,
-        "memo.restore",
-        &memo_id,
-        &json!({ "memoId": memo_id }),
-    )?;
+    let tx = database
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    let original_notebook_id: String = tx
+        .query_row(
+            "SELECT notebook_id FROM memos WHERE id = ?1",
+            [&memo_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let notebook_id = resolve_active_notebook_id(&tx, &original_notebook_id)?;
+    tx.execute(
+        "UPDATE memos SET notebook_id = ?1, is_deleted = 0, deleted_at = NULL,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?2",
+        rusqlite::params![notebook_id, memo_id],
+    )
+    .map_err(|e| e.to_string())?;
+    enqueue_change(&tx, "memo.restore", &memo_id, &json!({ "memoId": memo_id }))?;
+    tx.commit().map_err(|e| e.to_string())?;
     memo_value(database, &memo_id, true)
 }
 
@@ -792,7 +1213,7 @@ pub(crate) fn restore_memo_revision(
         .map_err(|e| e.to_string())?;
     insert_revision(&tx, &current, "desktop")?;
     tx.execute("UPDATE memos SET title = ?2, excerpt = ?3, tags_json = ?4, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_by = 'desktop' WHERE id = ?1", rusqlite::params![memo_id, if title.is_empty() { None } else { Some(title.clone()) }, text.chars().take(180).collect::<String>(), tags.to_string()]).map_err(|e| e.to_string())?;
-    tx.execute("UPDATE memo_contents SET content_json = ?2, content_markdown = ?3, content_text = ?4, content_hash = ?5, revision = ?6, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE memo_id = ?1", rusqlite::params![memo_id, content_json_text, markdown, text, hash, next_revision]).map_err(|e| e.to_string())?;
+    tx.execute("UPDATE memo_contents SET content_json = ?2, content_markdown = ?3, content_text = ?4, content_hash = ?5, revision = ?6, shared_table_revision = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE memo_id = ?1", rusqlite::params![memo_id, content_json_text, markdown, text, hash, next_revision]).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     enqueue_change(
         database,
@@ -805,4 +1226,293 @@ pub(crate) fn restore_memo_revision(
         }),
     )?;
     memo_value(database, &memo_id, true).map(|memo| json!({ "memo": memo }))
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    fn create_search_test_db() -> Connection {
+        let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+        conn.execute_batch(
+            "CREATE TABLE memos (
+               id TEXT PRIMARY KEY,
+               notebook_id TEXT NOT NULL,
+               title TEXT,
+               excerpt TEXT NOT NULL DEFAULT '',
+               tags_json TEXT NOT NULL DEFAULT '[]',
+               is_pinned INTEGER NOT NULL DEFAULT 0,
+               is_archived INTEGER NOT NULL DEFAULT 0,
+               is_deleted INTEGER NOT NULL DEFAULT 0,
+               created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00Z',
+               updated_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00Z',
+               deleted_at TEXT
+             );
+             CREATE TABLE memo_contents (
+               memo_id TEXT PRIMARY KEY,
+               content_text TEXT NOT NULL DEFAULT '',
+               content_markdown TEXT NOT NULL DEFAULT '',
+               revision INTEGER NOT NULL DEFAULT 1
+             );",
+        )
+        .expect("create schema");
+        conn
+    }
+
+    fn insert_test_memo(
+        conn: &Connection,
+        id: &str,
+        title: Option<&str>,
+        body: &str,
+        tags_json: &str,
+        updated_at: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO memos (id, notebook_id, title, excerpt, tags_json, updated_at)
+             VALUES (?1, 'nb_1', ?2, '', ?3, ?4)",
+            rusqlite::params![id, title, tags_json, updated_at],
+        )
+        .expect("insert memo");
+        conn.execute(
+            "INSERT INTO memo_contents (memo_id, content_text, content_markdown)
+             VALUES (?1, ?2, ?2)",
+            rusqlite::params![id, body],
+        )
+        .expect("insert content");
+    }
+
+    fn result_ids(value: &Value) -> Vec<String> {
+        value["memos"]
+            .as_array()
+            .expect("memos array")
+            .iter()
+            .map(|item| item["id"].as_str().expect("id").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn pages_natural_titles_in_both_directions() {
+        let conn = create_search_test_db();
+        conn.execute_batch(include_str!("../../../migrations/0113_memo_title_keys.sql"))
+            .unwrap();
+        for (id, title) in [
+            ("a", "1.2"),
+            ("b", "1.10"),
+            ("c", "（二）"),
+            ("d", "第十章"),
+        ] {
+            insert_test_memo(&conn, id, Some(title), "", "[]", "2026");
+        }
+        for (sort, expected) in [
+            ("title-asc", ["a", "b", "c", "d"]),
+            ("title-desc", ["d", "c", "b", "a"]),
+        ] {
+            let mut ids = Vec::new();
+            for offset in [0, 2] {
+                ids.extend(result_ids(
+                    &list_memos(&conn, &json!({"sort": sort, "offset": offset, "limit": 2}))
+                        .unwrap(),
+                ));
+            }
+            assert_eq!(ids, expected);
+        }
+    }
+
+    #[test]
+    fn supports_segmented_chinese_strict_relaxed_and_cross_field_queries() {
+        let conn = create_search_test_db();
+        insert_test_memo(
+            &conn,
+            "m_google_pwd",
+            Some("账号备份"),
+            "我的谷歌账号密码和恢复码都在这里",
+            "[\"安全\"]",
+            "2026-01-05T00:00:00Z",
+        );
+        insert_test_memo(
+            &conn,
+            "m_google_only",
+            Some("谷歌技巧"),
+            "记录一些谷歌高级搜索语法",
+            "[\"技巧\"]",
+            "2026-01-04T00:00:00Z",
+        );
+        insert_test_memo(
+            &conn,
+            "m_song",
+            Some("周末听一首歌"),
+            "今天循环播放了很久",
+            "[\"生活\"]",
+            "2026-01-03T00:00:00Z",
+        );
+        insert_test_memo(
+            &conn,
+            "m_deploy",
+            Some("深度学习与部署实践"),
+            "使用腾讯云服务器部署模型，完成第二季度验收",
+            "[\"算法\"]",
+            "2026-01-02T00:00:00Z",
+        );
+        insert_test_memo(
+            &conn,
+            "m_ops",
+            Some("运维演练"),
+            "完成了一次服务器 deployment 演练并泡了绿茶",
+            "[\"运维\"]",
+            "2026-01-01T00:00:00Z",
+        );
+
+        // 1) Continuous Chinese query without spaces ("谷歌密码") matches "谷歌账号密码"
+        let google_pwd = list_memos(
+            &conn,
+            &json!({
+                "q": "谷歌密码",
+                "searchPlan": {
+                    "strictTokens": ["密码", "谷歌"],
+                    "relaxedGroups": [["密码"], ["谷歌"]],
+                    "coverageTerms": ["密码", "谷歌"]
+                }
+            }),
+        )
+        .expect("list_memos");
+        assert_eq!(result_ids(&google_pwd), vec!["m_google_pwd"]);
+
+        // 2) Cross-field (tag + body) and out-of-order multi-word query
+        let cross_field = list_memos(
+            &conn,
+            &json!({
+                "q": "算法 第二季度",
+                "searchPlan": {
+                    "strictTokens": ["算法", "第二", "季度"],
+                    "relaxedGroups": [["算法"], ["第二", "季度"]],
+                    "coverageTerms": ["算法", "第二", "季度"]
+                }
+            }),
+        )
+        .expect("cross field");
+        assert_eq!(result_ids(&cross_field), vec!["m_deploy"]);
+
+        // 3) Relaxed fallback ordered by coverage DESC with pagination
+        let relaxed_p1 = list_memos(
+            &conn,
+            &json!({
+                "q": "深度学习 deployment",
+                "limit": 1,
+                "offset": 0,
+                "searchPlan": {
+                    "strictTokens": ["深度", "学习", "deployment"],
+                    "relaxedGroups": [["深度", "学习"], ["deployment"]],
+                    "coverageTerms": ["深度", "学习", "deployment"]
+                }
+            }),
+        )
+        .expect("relaxed page 1");
+        assert_eq!(relaxed_p1["totalCount"].as_i64(), Some(2));
+        assert_eq!(result_ids(&relaxed_p1), vec!["m_deploy"]);
+        assert_eq!(relaxed_p1["nextCursor"].as_str(), Some("1"));
+
+        let relaxed_p2 = list_memos(
+            &conn,
+            &json!({
+                "q": "深度学习 deployment",
+                "limit": 1,
+                "offset": 1,
+                "searchPlan": {
+                    "strictTokens": ["深度", "学习", "deployment"],
+                    "relaxedGroups": [["深度", "学习"], ["deployment"]],
+                    "coverageTerms": ["深度", "学习", "deployment"]
+                }
+            }),
+        )
+        .expect("relaxed page 2");
+        assert_eq!(result_ids(&relaxed_p2), vec!["m_ops"]);
+        assert!(relaxed_p2["nextCursor"].is_null());
+
+        // 4) Single CJK char ("茶") matches "绿茶"
+        let single_char = list_memos(
+            &conn,
+            &json!({
+                "q": "茶",
+                "searchPlan": {
+                    "strictTokens": ["茶"],
+                    "relaxedGroups": [],
+                    "coverageTerms": ["茶"]
+                }
+            }),
+        )
+        .expect("single char");
+        assert_eq!(result_ids(&single_char), vec!["m_ops"]);
+
+        // 5) Direct RPC caller without searchPlan still finds "谷歌账号密码" via CJK 2-gram fallback
+        let fallback = list_memos(&conn, &json!({ "q": "谷歌密码" })).expect("fallback");
+        assert_eq!(result_ids(&fallback), vec!["m_google_pwd", "m_google_only"]);
+    }
+
+    #[test]
+    fn lists_only_non_deleted_memos_containing_task_items() {
+        let conn = create_search_test_db();
+        conn.execute_batch(
+            "ALTER TABLE memos ADD COLUMN source_memo_ids TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE memos ADD COLUMN merge_source_count INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE memos ADD COLUMN merged_into_memo_id TEXT;
+             ALTER TABLE memo_contents ADD COLUMN content_json TEXT NOT NULL DEFAULT '{\"type\":\"doc\",\"content\":[]}';
+             ALTER TABLE memo_contents ADD COLUMN content_hash TEXT NOT NULL DEFAULT '';
+             ALTER TABLE memo_contents ADD COLUMN shared_table_revision INTEGER;",
+        )
+        .expect("extend test schema");
+
+        insert_test_memo(
+            &conn,
+            "m_plain",
+            Some("Plain"),
+            "普通笔记",
+            "[]",
+            "2026-01-01T00:00:00Z",
+        );
+        insert_test_memo(
+            &conn,
+            "m_unchecked",
+            Some("Open"),
+            "- [ ] 待办",
+            "[]",
+            "2026-01-02T00:00:00Z",
+        );
+        insert_test_memo(
+            &conn,
+            "m_checked_upper",
+            Some("Done"),
+            "- [X] 已完成",
+            "[]",
+            "2026-01-03T00:00:00Z",
+        );
+        insert_test_memo(
+            &conn,
+            "m_json_only",
+            Some("Json"),
+            "无标记文本",
+            "[]",
+            "2026-01-04T00:00:00Z",
+        );
+        conn.execute(
+            "UPDATE memo_contents SET content_json = ?1 WHERE memo_id = 'm_json_only'",
+            rusqlite::params![r#"{"type":"doc","content":[{"type":"taskList","content":[{"type":"taskItem","attrs":{"checked":false}}]}]}"#],
+        )
+        .expect("update json");
+        insert_test_memo(
+            &conn,
+            "m_deleted",
+            Some("Trash"),
+            "- [ ] 已删除",
+            "[]",
+            "2026-01-05T00:00:00Z",
+        );
+        conn.execute("UPDATE memos SET is_deleted = 1 WHERE id = 'm_deleted'", [])
+            .expect("delete memo");
+
+        let listed = list_todo_memos(&conn).expect("list_todo_memos");
+        assert_eq!(
+            result_ids(&listed),
+            vec!["m_json_only", "m_checked_upper", "m_unchecked"]
+        );
+    }
 }

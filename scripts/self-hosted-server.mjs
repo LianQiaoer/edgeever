@@ -1,3 +1,7 @@
+import { backfillMemoTitleFeed } from "../apps/api/src/memo-title-backfill.ts";
+import { runOnlineTableMigration } from "../apps/api/src/table-storage-migration.ts";
+import { backfillSearchDocumentsBatch } from "../apps/api/src/memo-search-index.ts";
+import { readSharedMemoMarkdown } from "../apps/api/src/table-memo-storage.ts";
 import { Database } from "bun:sqlite";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -5,12 +9,14 @@ import { fileURLToPath } from "node:url";
 import { hasBootstrapCredential } from "../apps/api/src/auth-bootstrap.ts";
 import { isUnauthenticatedAccessEnabled } from "../apps/api/src/auth-state.ts";
 import { isEdgeEverAppPath } from "../apps/api/src/app-paths.ts";
+import { isDemoModeEnabled } from "../apps/api/src/demo-mode.ts";
 import { fetchEdgeEverApp } from "../apps/api/src/index.ts";
 import { isNotebookSitePagePath, renderNotebookSitePage } from "../apps/api/src/notebook-site-page.ts";
 import { isPublicMemoSharePagePath, renderPublicMemoSharePage } from "../apps/api/src/share-page.ts";
 import { nodePublicFetch } from "../apps/api/src/node-public-network.ts";
 import { createSelfHostedStorageAdapter } from "../apps/api/src/self-hosted-storage-adapter.ts";
 import { resolveSelfHostedConfig } from "./self-hosted-config.mjs";
+import { createSelfHostedPosterRenderEvents } from "./self-hosted-poster-render-events.mjs";
 import { ensureSelfHostedCredentialSecrets, loadSelfHostedEnvironment } from "./self-hosted-secrets.mjs";
 import { serveSelfHostedStatic } from "./self-hosted-static.mjs";
 
@@ -115,6 +121,7 @@ const executionContext = {
   waitUntil: (promise) => Promise.resolve(promise).catch((error) => console.error("[self-hosted] background task failed", error)),
   passThroughOnException: () => undefined,
 };
+const posterRenderEvents = createSelfHostedPosterRenderEvents(storage.db);
 
 const server = Bun.serve({
   hostname: config.hostname,
@@ -122,18 +129,29 @@ const server = Bun.serve({
   // Model providers may take longer than Bun's 10-second default to emit the
   // first streaming token. Keep the connection alive within Bun's supported range.
   idleTimeout: config.idleTimeout,
-  async fetch(request) {
+  websocket: posterRenderEvents.websocket,
+  async fetch(request, server) {
     const pathname = new URL(request.url).pathname;
     const loadAppShell = () => serveSelfHostedStatic(new Request(new URL("/index.html", request.url)), webDirectory);
+    const demoMode = isDemoModeEnabled(env.EDGE_EVER_DEMO_MODE);
     if (isNotebookSitePagePath(pathname)) {
-      return renderNotebookSitePage(request, storage.db, loadAppShell);
+      return renderNotebookSitePage(request, storage.db, loadAppShell, { demoMode });
     }
     if (isPublicMemoSharePagePath(pathname)) {
-      const page = await renderPublicMemoSharePage(request, storage.db, loadAppShell);
+      const page = await renderPublicMemoSharePage(request, storage.db, loadAppShell, readSharedMemoMarkdown, { demoMode });
       if (page) return page;
     }
     if (isEdgeEverAppPath(pathname)) {
-      return fetchEdgeEverApp(request, env, executionContext);
+      let upgraded = false;
+      const response = await fetchEdgeEverApp(request, {
+        ...env,
+        enqueuePosterRender: (input) => posterRenderEvents.enqueue(server, input),
+        connectPosterRenderEvents: (upgradeRequest, workspace) => {
+          upgraded = posterRenderEvents.upgrade(server, upgradeRequest, workspace);
+          return new Response(null, { status: upgraded ? 204 : 400 });
+        },
+      }, executionContext);
+      return upgraded ? undefined : response;
     }
     return serveSelfHostedStatic(request, webDirectory);
   },
@@ -145,19 +163,57 @@ console.log(`[self-hosted] storage backend: ${config.storageBackend}`);
 console.log(`[self-hosted] idle timeout: ${config.idleTimeout}s`);
 
 let shuttingDown = false;
+let migrationTimer;
+let migrationTick;
+let searchBackfillTimer;
+let searchBackfillTick;
+const migrateTables = () => {
+  migrationTick = runOnlineTableMigration(storage.db).then(
+    (state) => { if (!shuttingDown && (state.phase !== "active" || state.backfillPending)) migrationTimer = setTimeout(migrateTables, 1000); },
+    (error) => {
+      console.error("[self-hosted] table migration paused; checkpoint retained", error);
+      if (!shuttingDown) migrationTimer = setTimeout(migrateTables, 60_000);
+    },
+  );
+};
+const backfillSearchIndex = () => {
+  searchBackfillTick = Promise.all([backfillSearchDocumentsBatch(storage.db), backfillMemoTitleFeed(storage.db)]).then(
+    ([state, pendingTitles]) => { if (!shuttingDown && (state.remaining || pendingTitles)) searchBackfillTimer = setTimeout(backfillSearchIndex, 1000); },
+    (error) => {
+      console.warn("[self-hosted] search segmentation backfill paused", error);
+      if (!shuttingDown) searchBackfillTimer = setTimeout(backfillSearchIndex, 60_000);
+    },
+  );
+};
+migrationTimer = setTimeout(migrateTables, 1000);
+searchBackfillTimer = setTimeout(backfillSearchIndex, 1500);
 const shutdown = async (signal) => {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearTimeout(migrationTimer);
+  clearTimeout(searchBackfillTimer);
   console.log(`[self-hosted] received ${signal}; shutting down`);
 
+  let forceStopTimer;
   try {
-    await server.stop();
+    const stopped = server.stop();
+    posterRenderEvents.close();
+    // Bun can leave a graceful stop pending after upgraded sockets close.
+    // Leave time for in-flight HTTP before forcing shutdown and checkpointing.
+    const forcedStop = new Promise((resolve, reject) => {
+      forceStopTimer = setTimeout(() => server.stop(true).then(resolve, reject), 5_000);
+    });
+    await Promise.race([stopped, forcedStop]);
+    await migrationTick;
+    await searchBackfillTick;
     sqlite.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     sqlite.close();
     console.log("[self-hosted] shutdown complete");
   } catch (error) {
     console.error("[self-hosted] shutdown failed", error);
     process.exitCode = 1;
+  } finally {
+    clearTimeout(forceStopTimer);
   }
 };
 

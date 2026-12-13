@@ -59,6 +59,8 @@ EdgeEver features a classic three-pane structure (Notebook Tree · Note Stream �
 
 Select messages in WeChat, tap "Combine and Forward" (合并转发), and choose **EdgeEver** under "Forward to Other Apps" to convert conversations into structured notes.
 
+On Mac, if you haven’t chosen whether to enable the sharing extension, the desktop app shows a one-time setup prompt in the foreground. Select **Open System Settings** and turn on EdgeEver under **Sharing** to start forwarding directly from WeChat. If you dismiss the prompt, the guide is also available under **Settings → Backup & Import → Import from WeChat**.
+
 - **Format Parsing**: Parses senders, timestamps, emojis, and links into clean layouts.
 - **Media Preservation**: Images are embedded inline; documents and media files are saved as attachments with full-text search support.
 
@@ -353,4 +355,4 @@ Go to **Settings → Backup & Import → Import from Other Apps** and click **St
 
 | 2. Select Source Platform & Load Files |
 | :---: |
-| ![EdgeEver Import from Other Apps dialog supporting Notion, SiYuan, flomo, Evernote, Obsidian, and Joplin](assets/best-practices/original-image/import-from-other-note/import-dialog-v2.png) |
+| ![EdgeEver Import Notes dialog supporting spreadsheets, Markdown, Notion, SiYuan, flomo, Evernote, Obsidian, and Joplin](assets/best-practices/original-image/import-from-other-note/import-dialog-v3.png) |

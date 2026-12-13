@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { DEFAULT_MEMO_TITLE, parseDiagramDocument, type MemoDetail, type Notebook, type TiptapDoc } from "@edgeever/shared";
+import { DEFAULT_MEMO_TITLE, parseDiagramDocument, type MemoDetail, type Notebook, type TiptapDoc } from "@edgeever/shared/mobile-native";
 import {
   NOTE_IMAGE_THEMES,
   NOTE_IMAGE_THEME_OPTIONS,
@@ -34,9 +34,11 @@ import { safeDomCall } from "../lib/safe-dom-call";
 import {
   getMobileImageTarget,
   openMobileResource,
+  openMobileResourceWithApp,
   parseMobileResourceTargetJson,
   saveMobileResourceAs,
   type MobileResourceTarget,
+  type MobileResourceTransferHooks,
 } from "../lib/mobile-attachments";
 import { localizeUntitledMemoTitle, useMobileLocale, getMobileCatalog, formatMobileCopy, type MobileLocale } from "../lib/mobile-locale";
 import {
@@ -606,17 +608,14 @@ export const MemoDetailModal = ({
     updateMutation,
   });
 
-  const downloadResource = useCallback(async (target: MobileResourceTarget) => {
+  const downloadResource = useCallback(async (target: MobileResourceTarget, hooks?: MobileResourceTransferHooks) => {
     if (!client) throw new Error(getMobileCatalog(resolvedLocale).mobile.common.resourceUnavailable);
-    try {
-      await openMobileResource(client, target, { baseUrl, token: session?.token });
-    } catch (error) {
-      Alert.alert(
-        getMobileCatalog(resolvedLocale).mobile.memoDetail.openResourceFailed,
-        error instanceof Error ? error.message : getMobileCatalog(resolvedLocale).mobile.common.tryAgainLater
-      );
-      throw error;
-    }
+    await openMobileResource(client, target, { baseUrl, token: session?.token }, hooks);
+  }, [baseUrl, client, resolvedLocale, session?.token]);
+
+  const openResourceWithApp = useCallback(async (target: MobileResourceTarget, hooks?: MobileResourceTransferHooks) => {
+    if (!client) throw new Error(getMobileCatalog(resolvedLocale).mobile.common.resourceUnavailable);
+    await openMobileResourceWithApp(client, target, { baseUrl, token: session?.token }, hooks);
   }, [baseUrl, client, resolvedLocale, session?.token]);
   const handleViewerNotebookSelect = useCallback((nextNotebookId: string) => {
     setViewerNotebookPickerOpen(false);
@@ -646,9 +645,9 @@ export const MemoDetailModal = ({
     }
   };
 
-  const saveResourceAs = useCallback(async (target: MobileResourceTarget) => {
+  const saveResourceAs = useCallback(async (target: MobileResourceTarget, hooks?: MobileResourceTransferHooks) => {
     if (!client) throw new Error(getMobileCatalog(resolvedLocale).mobile.common.resourceUnavailable);
-    const result = await saveMobileResourceAs(client, target, { baseUrl, token: session?.token });
+    const result = await saveMobileResourceAs(client, target, { baseUrl, token: session?.token }, hooks);
     if (result.kind === "saf") {
       Alert.alert(
         getMobileCatalog(resolvedLocale).mobile.common.downloaded,
@@ -1974,6 +1973,7 @@ export const MemoDetailModal = ({
             await onDeleteResource(memo, target);
           }}
           onDownload={isEditing ? editor.downloadResource : downloadResource}
+          onOpenWith={isEditing ? editor.openResourceWithApp : openResourceWithApp}
           onRename={async (target, filename) => {
             if (isEditing) {
               await editor.renameResource(target, filename);

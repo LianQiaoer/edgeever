@@ -1,26 +1,35 @@
 {
-  "version": "2.30.0",
+  "version": "2.54.0",
   "changes": {
     "en-US": [
-      "Repair desktop attachment caching so interrupted downloads cannot leave truncated files or corrupt later previews.",
-      "Fix syncing and displaying merged desktop notes, including missing separators and recovery of content merged by older clients.",
-      "Improve Evernote imports with support for long titles and an optional recovery mode that skips invalid or missing attachments while preserving the remaining note content.",
-      "Reduce loading overhead when opening the workspace, editor, and personal center on Web and desktop.",
-      "Fix desktop local agents confusing background context with the current request and replying with setup acknowledgments."
+      "Added configurable code block folding across the editor, public shares, and published notebook sites with peek/hidden styles and line thresholds in Reading settings, a unified code block header bar, and collapse/expand-all controls on shared and published pages. Thanks to @he-can (#1057).",
+      "Added heading anchor support for internal note links and reference cards, allowing you to pick specific headings via `@note#heading` or the nested heading picker and jump directly to the target section.",
+      "Added standard, wide, and full-width page presets in focus mode, and improved table header and cell wrapping so multi-column tables stay readable instead of squeezing into narrow columns.",
+      "Markdown import now recognizes styled HTML img tags while preserving image width scaling, and in-note find and replace now supports regular expressions.",
+      "Removed the dialog animation when adding tags on desktop and Web and anchored the tag picker directly below the add-tag button for faster consecutive tagging. Thanks to @pingshengyanyuren-a11y (#1048).",
+      "Fixed rich-text inline Markdown formatting when typing inside paired delimiters (such as backticks) before moving the caret out, and fixed mark boundary handling so typing after inline code or marks no longer extends the formatting.",
+      "Fixed blank image layers when previewing scanned PDFs containing CCITT G4 / JBIG2 images by bundling the minimal PDF.js WASM decoder, and added a non-blocking banner with download and external-open actions if image decoding fails.",
+      "Fixed false sync conflicts when saving poster notes and ensured pending poster preview image uploads flush reliably."
     ],
     "zh-CN": [
-      "修复桌面端附件缓存，避免下载中断留下不完整文件或影响后续预览。",
-      "修复桌面端合并笔记的同步与显示，恢复分隔线，并兼容旧版客户端合并的内容。",
-      "改进 Evernote 导入，支持超长标题，并可选择跳过异常或缺失附件以恢复其余笔记内容。",
-      "减少 Web 和桌面端打开工作区、编辑器、个人中心时的加载负担。",
-      "修复桌面端本地 AI 代理将背景信息误当成当前问题、只回复就绪确认的情况。"
+      "编辑器、公开分享页与发布站点新增代码块折叠功能，可在「阅读」设置中配置折叠样式与折叠行数阈值，统一三端代码块头部栏并在分享页与发布站点支持一键折叠或展开全部代码。感谢 @he-can（#1057）。",
+      "笔记内链引用与引用卡片支持关联到目标笔记的具体标题章节，可通过 `@笔记名#章节名` 或二级章节列表选择，点击后自动滚动定位到对应标题。",
+      "专注模式新增标准、宽幅与全宽三档页面宽度切换，并优化正文表格断词与表头布局，避免多列表格被挤压折行。",
+      "Markdown 导入支持识别带缩放样式的 HTML img 标签并保留图片宽度比例，编辑器内查找与替换新增正则表达式模式支持。",
+      "桌面端与 Web 端点击「添加标签」时去掉弹窗动画，标签输入面板直接锚定在触发按钮下方展开，方便连续添加标签。感谢 @pingshengyanyuren-a11y（#1048）。",
+      "修复富文本编辑器先输入成对反引号等行内定界符再于中间输入内容时无法转换为行内样式的问题，并修复在行内样式右边界继续输入时样式异常向外扩散的光标定位问题。",
+      "修复 PDF 内嵌预览打开含 CCITT G4 / JBIG2 扫描图像页面时图像层白页的问题，并在图像解码失败时提供非阻塞提示条及下载、外部打开快捷入口。",
+      "修复海报笔记保存时因预览图上传未完成或本地镜像竞态引发的误报同步冲突，确保海报预览图可靠上传。"
     ],
     "ja": [
-      "デスクトップ版の添付ファイルキャッシュを修正し、中断されたダウンロードによるファイルの欠損やプレビューへの影響を防ぎます。",
-      "デスクトップ版で結合したノートの同期と表示を修正し、区切り線と旧バージョンで結合した内容を復元します。",
-      "Evernoteのインポートで長いタイトルに対応し、不正または欠落した添付ファイルをスキップして残りのノート内容を復元できるようにしました。",
-      "Web版とデスクトップ版で、ワークスペース、エディター、パーソナルセンターを開く際の読み込み負荷を軽減しました。",
-      "デスクトップ版のローカルAIエージェントが背景情報を現在の依頼と取り違え、準備完了の確認だけを返す問題を修正しました。"
+      "エディタ、公開共有ページ、公開ノートブックサイトにコードブロックの折りたたみ機能を追加し、「閲覧」設定で折りたたみスタイルや行数しきい値を設定できるようになりました。またヘッダーバーを統一し、共有・公開ページに一括折りたたみ・展開ボタンを追加しました。@he-can（#1057）に感謝します。",
+      "ノート内部リンクおよび参照カードで見出しアンカーを指定できるようになり、`@ノート名#見出し名` や見出しピッカーから対象セクションを選んで直接ジャンプできます。",
+      "フォーカスモードに標準・ワイド・全幅のページ幅プリセットを追加し、複数列の表見出しやセルが窮屈に折り返されないようレイアウトを改善しました。",
+      "Markdown インポートでスタイル付き HTML img タグと幅の拡大縮小比率を認識できるようになり、エディタ内の検索・置換で正規表現に対応しました。",
+      "デスクトップおよび Web 版で「タグを追加」時のアニメーションをなくし、タグ入力パネルをボタン直下に固定表示して連続入力しやすくしました。@pingshengyanyuren-a11y（#1048）に感謝します。",
+      "リッチテキストエディタでバッククォートなどの対になる記号を先に入力してから中身を書いた際に書式変換されない問題と、インライン書式の右端で追加入力すると書式が広がってしまう問題を修正しました。",
+      "CCITT G4 / JBIG2 スキャン画像を含む PDF のプレビューで画像レイヤーが白紙になる問題を修正し、デコード失敗時にダウンロードや外部アプリで開くための案内バナーを表示するようにしました。",
+      "ポスターノートの保存時にプレビュー画像のアップロード未完了や競合によって誤った同期競合が発生する問題を修正し、プレビュー画像を確実に保存できるようにしました。"
     ]
   }
 }

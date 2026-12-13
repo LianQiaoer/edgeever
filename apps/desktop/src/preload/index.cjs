@@ -44,6 +44,8 @@ contextBridge.exposeInMainWorld("edgeeverDesktop", Object.freeze({
   setScreenshotShortcut: (binding) => ipcRenderer.invoke("desktop:set-screenshot-shortcut", binding),
   loginItem: () => ipcRenderer.invoke("desktop:login-item"),
   setLoginItem: (patch) => ipcRenderer.invoke("desktop:set-login-item", patch),
+  menuBar: () => ipcRenderer.invoke("desktop:menu-bar"),
+  setMenuBar: (patch) => ipcRenderer.invoke("desktop:set-menu-bar", patch),
   captureGlobalShortcut: (capturing) => ipcRenderer.invoke("desktop:capture-global-shortcut", capturing),
   setAccountScope: (accountId) => ipcRenderer.invoke("desktop:set-account-scope", accountId),
   apiBaseUrl: ipcRenderer.sendSync("desktop:api-base-url-sync"),
@@ -80,7 +82,9 @@ contextBridge.exposeInMainWorld("edgeeverDesktop", Object.freeze({
     return () => ipcRenderer.removeListener("desktop:ai-direct-chunk", listener);
   },
   listAcpAdapters: () => ipcRenderer.invoke("desktop:acp-list"),
+  setAcpAdapterMode: (mode) => ipcRenderer.invoke("desktop:acp-set-mode", "antigravity", mode),
   chooseAcpAdapterPath: () => ipcRenderer.invoke("desktop:acp-choose-path", "antigravity"),
+  clearAcpAdapterPath: () => ipcRenderer.invoke("desktop:acp-clear-path", "antigravity"),
   probeAcpAdapter: (input) => ipcRenderer.invoke("desktop:acp-probe", input),
   installAcpAdapter: (id) => ipcRenderer.invoke("desktop:acp-install", id),
   authenticateAcpAdapter: (input) => ipcRenderer.invoke("desktop:acp-authenticate", input),
@@ -130,6 +134,8 @@ contextBridge.exposeInMainWorld("edgeeverDesktop", Object.freeze({
   listStagedResources: () => ipcRenderer.invoke("desktop:list-staged-resources"),
   listStagedResourceAliases: (memoId) => ipcRenderer.invoke("desktop:list-staged-resource-aliases", memoId),
   recordStagedResourceAlias: (id, uploadedUrl) => ipcRenderer.invoke("desktop:record-staged-resource-alias", id, uploadedUrl),
+  recordStagedResourceUploadSession: (id, uploadSession) =>
+    ipcRenderer.invoke("desktop:record-staged-resource-upload-session", id, uploadSession),
   remapStagedResourceMemoIds: (mappings) => ipcRenderer.invoke("desktop:remap-staged-resource-memo-ids", mappings),
   readStagedResource: (id) => ipcRenderer.invoke("desktop:read-staged-resource", id),
   readStagedResourcePart: (id, start, length) => ipcRenderer.invoke("desktop:read-staged-resource-part", id, start, length),
@@ -164,7 +170,7 @@ contextBridge.exposeInMainWorld("edgeeverDesktop", Object.freeze({
     ipcRenderer.on("desktop:note-window-sync", listener);
     return () => ipcRenderer.removeListener("desktop:note-window-sync", listener);
   },
-  openMemoInMainWindow: (memoId) => ipcRenderer.invoke("desktop:open-memo-in-main-window", memoId),
+  openMemoInMainWindow: (memoId, heading) => ipcRenderer.invoke("desktop:open-memo-in-main-window", memoId, heading),
   setRichTextHeadingShortcutActive: (active) => {
     ipcRenderer.sendSync("desktop:rich-text-heading-shortcut", active === true);
   },
@@ -185,11 +191,22 @@ contextBridge.exposeInMainWorld("edgeeverDesktop", Object.freeze({
     return () => ipcRenderer.removeListener("desktop:hibernate-prepare", listener);
   },
   syncScheduledTasks: (tasks) => ipcRenderer.invoke("desktop:sync-scheduled-tasks", tasks),
+  showTodoReminder: (payload) => ipcRenderer.invoke("desktop:show-todo-reminder", payload),
   onScheduledTask: (callback) => {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on("desktop:scheduled-task", listener);
     return () => ipcRenderer.removeListener("desktop:scheduled-task", listener);
   },
+  syncConnectorSchedules: (tasks) => ipcRenderer.invoke("desktop:sync-connector-schedules", tasks),
+  onConnectorScheduleRun: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("desktop:connector-schedule-run", listener);
+    return () => ipcRenderer.removeListener("desktop:connector-schedule-run", listener);
+  },
+  testConnectorLocally: (payload) => ipcRenderer.invoke("desktop:connector-test", payload),
+  browseConnectorLocally: (payload) => ipcRenderer.invoke("desktop:connector-browse", payload),
+  pullConnectorLocally: (payload) => ipcRenderer.invoke("desktop:connector-pull", payload),
+  pushConnectorLocally: (payload) => ipcRenderer.invoke("desktop:connector-push", payload),
   onImportMarkdown: (callback) => {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on("desktop:import-markdown", listener);
@@ -206,6 +223,14 @@ contextBridge.exposeInMainWorld("edgeeverDesktop", Object.freeze({
   })),
   finishWeChatImport: (importId, success) => ipcRenderer.invoke("desktop:finish-wechat-import", importId, success),
   retryWeChatImport: (importId) => ipcRenderer.invoke("desktop:retry-wechat-import", importId),
+  ...(process.platform === "darwin" && {
+    wechatShareExtensionStatus: () => ipcRenderer.invoke("desktop:wechat-share-extension-status"),
+    claimWeChatShareSetup: () => ipcRenderer.invoke("desktop:claim-wechat-share-setup"),
+    openWeChatShareSettings: () => {
+      if (!navigator.userActivation?.isActive) return Promise.resolve(false);
+      return ipcRenderer.invoke("desktop:open-wechat-share-settings");
+    },
+  }),
   onImportWeChatChat: (callback) => {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on("desktop:import-wechat-chat", listener);

@@ -6,6 +6,14 @@ import {
 } from "./ai-direct-stream";
 import type { AiRunRequest } from "./ai-long-generation";
 import { throwIfAborted } from "./abort-signal";
+import { createBackupRestoreEndpoints } from "./backup-restore-client";
+import { ApiRequestError, createRequestTransport, type EdgeEverClientRequestContext } from "./request-transport";
+import {
+  createResourceTransfer,
+  type ResourceUploadProgressOptions,
+  type ResourceResponse,
+} from "./resource-transfer";
+export type { ResourceUploadProgressOptions };
 
 import { createPluginCapabilities } from './plugin-capabilities';
 import type {
@@ -20,6 +28,8 @@ import type {
   CompanionEvent,
   CompanionToolExecuteResult,
   ApiToken,
+  TokenNotebookAccess,
+  TokenNotebookAccessLevel,
   AuthSession,
   LoginInput,
   LoginMfaInput,
@@ -34,16 +44,21 @@ import type {
   LoginDeviceSession,
   InstanceUser,
   CreatedApiToken,
-  JsonBackupMemo,
-  JsonBackupNotebook,
-  JsonBackupAiPrompt,
   JsonBackupRevision,
+  BackupState,
+  BackupVersion,
   MemoDetail,
   MemoEditSession,
   MemoRevision,
   MemoSummary,
   MemoShare,
   NotebookShare,
+  InternalShareRecipient,
+  InternalMemoShare,
+  InternalNotebookShare,
+  SharedWithMeNotebook,
+  SharedWithMeMemoSummary,
+  SharedWithMeMemoDetail,
   PublicNotebookShare,
   NotebookSiteUpdate,
   NotebookSiteSearchResult,
@@ -58,6 +73,19 @@ import type {
   MemoTemplate,
   ScheduledTask,
   ScheduledTaskRun,
+  ConnectorBindingDirection,
+  ConnectorBindingPushCandidatesResponse,
+  ConnectorBindingSummary,
+  ConnectorBrowseResponse,
+  ConnectorDesktopCredentials,
+  ConnectorIngestResponse,
+  ConnectorMemoLinkSummary,
+  ConnectorMemoPullResponse,
+  ConnectorProvidersResponse,
+  ConnectorPushResponse,
+  ConnectorRecordSummary,
+  ConnectorRunSummary,
+  ConnectorsListResponse,
   WorkspaceExtension,
   WorkspaceExtensionUpsertInput,
   Notebook,
@@ -94,12 +122,10 @@ import type {
   PluginPublicFetchResponse,
 } from "@edgeever/shared";
 
-export const MAX_SINGLE_REQUEST_UPLOAD_BYTES = 5 * 1024 * 1024;
-
-export type EdgeEverClientRequestContext = {
-  path: string;
-  token?: string;
-};
+export { MAX_SINGLE_REQUEST_UPLOAD_BYTES } from "./resource-transfer";
+export type { MultipartResourceUploadSource, ResourceResponse, ResourceUploadResponse } from "./resource-transfer";
+export { ApiRequestError } from "./request-transport";
+export type { ApiResponseDiagnostics, EdgeEverClientRequestContext } from "./request-transport";
 
 export type EdgeEverClientOptions = {
   baseUrl?: string | (() => string);
@@ -123,21 +149,12 @@ export type EdgeEverClientOptions = {
   onUnauthorized?: (context: EdgeEverClientRequestContext) => void | Promise<void>;
 };
 
-export type MultipartResourceUploadSource = {
-  filename: string;
-  mimeType: string;
-  byteSize: number;
-  readPart: (start: number, end: number) => Promise<Blob | Uint8Array<ArrayBuffer>>;
-  /** Importers use this to distinguish an uncertain commit from a failed part. */
-  onBeforeComplete?: () => void | Promise<void>;
-  onPartUploaded?: (byteSize: number) => void;
-};
-
 export type InstanceHealth = {
   ok: true;
+  tableSchemaVersion?: number;
   name: string;
   runtime?: string | null;
-  containerImageSource?: "official-ghcr" | "official-cn-mirror" | "custom" | "unknown" | string | null;
+  containerImageSource?: "official-ghcr" | "custom" | "unknown" | string | null;
   authMode?: string | null;
   build?: string | null;
   deployment?: DeploymentMetadata | null;
@@ -160,7 +177,7 @@ export type InstanceRelease = {
 };
 
 export type MemoFilterMode = "all" | "tagged" | "untagged" | "pinned";
-export type MemoSortMode = "updated-desc" | "created-desc" | "title-asc" | "title-desc";
+export type MemoSortMode = "updated-desc" | "updated-asc" | "created-desc" | "created-asc" | "title-asc" | "title-desc";
 
 export type ListNotebooksResponse = {
   notebooks: Notebook[];
@@ -188,6 +205,10 @@ export type ListTagsResponse = {
 export type ListApiTokensResponse = {
   apiTokens: ApiToken[];
   availableScopes: string[];
+};
+
+export type ApiTokenUpdateResponse = {
+  apiToken: ApiToken;
 };
 
 export type InstanceStorageUsageResponse = {
@@ -280,21 +301,6 @@ export type NotebookResponse = {
   notebook: Notebook;
 };
 
-export type ResourceResponse = {
-  resource: Resource;
-};
-
-export type ResourceUploadResponse = {
-  upload: {
-    id: string;
-    resourceId: string;
-    partSize: number;
-    partCount: number;
-    byteSize: number;
-    expiresAt: string;
-  };
-};
-
 export type MarkdownExportPage = {
   memos: MemoDetail[];
   resources: Resource[];
@@ -350,28 +356,6 @@ export type MobileSyncChange = SyncChange;
 /** @deprecated Use SyncChangesResponse; kept for mobile source compatibility. */
 export type MobileSyncChangesPage = SyncChangesResponse;
 
-export class ApiRequestError extends Error {
-  status: number;
-  code?: string;
-  details?: unknown;
-  responseDiagnostics?: ApiResponseDiagnostics;
-
-  constructor(
-    message: string,
-    status: number,
-    code?: string,
-    details?: unknown,
-    responseDiagnostics?: ApiResponseDiagnostics,
-  ) {
-    super(message);
-    this.name = "ApiRequestError";
-    this.status = status;
-    this.code = code;
-    this.details = details;
-    this.responseDiagnostics = responseDiagnostics;
-  }
-}
-
 /** The second-step challenge carried by a 401 `mfa_required` login error. */
 export const getMfaChallenge = (error: unknown): MfaChallenge | null => {
   if (!(error instanceof ApiRequestError) || error.status !== 401 || error.code !== "mfa_required") return null;
@@ -388,16 +372,13 @@ export const getMfaChallenge = (error: unknown): MfaChallenge | null => {
 export const isMfaRebindRequiredError = (error: unknown) =>
   error instanceof ApiRequestError && error.status === 403 && error.code === "mfa_rebind_required";
 
-export type ApiResponseDiagnostics = {
-  cloudflareMitigated: boolean;
-  isEdgeEverApiError: boolean;
-  rayId?: string;
-};
-
 export type { SyncBootstrapResponse, SyncChangesResponse };
 
 export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
-  const getFetch = () => options.fetch ?? globalThis.fetch;
+  const transport = createRequestTransport(options);
+  const { getFetch, send, request, throwRequestError } = transport;
+  const resources = createResourceTransfer(transport);
+  const backupRestore = createBackupRestoreEndpoints(transport, resources);
   // models.dev allows any origin, so it is read directly, never through the model relay (#652).
   const modelCatalogFetch = () => options.modelCatalogFetch === null ? undefined : options.modelCatalogFetch ?? globalThis.fetch;
   const providerFetch = (): typeof fetch => async (url, init) => {
@@ -419,90 +400,6 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       return response;
     });
   };
-  const getBaseUrl = () => normalizeBaseUrl(
-    typeof options.baseUrl === "function" ? options.baseUrl() : options.baseUrl,
-  );
-  const getToken = () => {
-    const token = typeof options.token === "function" ? options.token() : options.token;
-    return token || undefined;
-  };
-
-  const send = async (
-    path: string,
-    init?: RequestInit,
-    requestOptions?: { attachToken?: boolean; setJsonContentType?: boolean },
-  ) => {
-    const token = getToken();
-    const context: EdgeEverClientRequestContext = { path, ...(token ? { token } : {}) };
-    await options.beforeRequest?.(context);
-
-    const headers = new Headers(init?.headers);
-    const attachToken = requestOptions?.attachToken
-      ?? options.shouldAttachToken?.(path)
-      ?? true;
-
-    if (token && attachToken && !headers.has("Authorization")) {
-      headers.set("Authorization", `Bearer ${token}`);
-    }
-
-    if (
-      requestOptions?.setJsonContentType !== false
-      && !(init?.body instanceof FormData)
-      && !headers.has("Content-Type")
-    ) {
-      headers.set("Content-Type", "application/json");
-    }
-
-    const requestUrl = isAbsoluteHttpUrl(path) ? path : `${getBaseUrl()}${path}`;
-    const response = await getFetch()(requestUrl, {
-      credentials: "include",
-      ...init,
-      headers,
-    });
-
-    return { context, response };
-  };
-
-  const throwRequestError = async (
-    context: EdgeEverClientRequestContext,
-    response: Response,
-    fallbackMessage = "Request failed",
-  ): Promise<never> => {
-    const body = await response.json().catch(() => null);
-    const rayId = response.headers.get("cf-ray")?.trim();
-    const error =
-      body && typeof body === "object" && "error" in body
-        ? (body as { error?: { code?: string; message?: string; details?: unknown } }).error
-        : undefined;
-    const responseDiagnostics: ApiResponseDiagnostics = {
-      cloudflareMitigated: response.headers.get("cf-mitigated") === "challenge",
-      isEdgeEverApiError: Boolean(error && typeof error === "object"),
-      ...(rayId ? { rayId } : {}),
-    };
-
-    if (response.status === 401) {
-      void options.onUnauthorized?.(context);
-    }
-
-    throw new ApiRequestError(
-      error?.message || response.statusText || fallbackMessage,
-      response.status,
-      error?.code,
-      error?.details,
-      responseDiagnostics,
-    );
-  };
-
-  const request = async <T>(path: string, init?: RequestInit): Promise<T> => {
-    const { context, response } = await send(path, init);
-
-    if (!response.ok) {
-      await throwRequestError(context, response);
-    }
-
-    return response.json() as Promise<T>;
-  };
-
   const requestPluginPublic = async (input: PluginPublicFetchRequest, signal?: AbortSignal): Promise<PluginPublicFetchResponse> => {
     const { context, response } = await send("/api/v1/plugins/network/fetch", {
       method: "POST",
@@ -527,182 +424,10 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
     };
   };
 
-  const requestResourceResponse = async (path: string, init?: RequestInit) => {
-    const isAbsolute = isAbsoluteHttpUrl(path);
-    const { context, response } = await send(path, init, {
-      attachToken: !isAbsolute,
-      setJsonContentType: false,
-    });
-    if (!response.ok) await throwRequestError(context, response, "Resource download failed");
-    return response;
-  };
-
-  const requestBlob = async (path: string) => (await requestResourceResponse(path)).blob();
-
   const requestArrayBuffer = async (path: string) => {
     const { context, response } = await send(path, undefined, { setJsonContentType: false });
     if (!response.ok) await throwRequestError(context, response, "Binary download failed");
     return response.arrayBuffer();
-  };
-
-  const uploadMemoResourceParts = async (memoId: string, source: MultipartResourceUploadSource) => {
-    const filename = source.filename.trim() || "attachment";
-    const mimeType = source.mimeType || "application/octet-stream";
-    const { upload } = await request<ResourceUploadResponse>(
-      `/api/v1/memos/${encodeURIComponent(memoId)}/resource-uploads`,
-      {
-        method: "POST",
-        body: JSON.stringify({ filename, mimeType, byteSize: source.byteSize }),
-      },
-    );
-
-    try {
-      for (let partNumber = 1; partNumber <= upload.partCount; partNumber += 1) {
-        const start = (partNumber - 1) * upload.partSize;
-        const chunk = await source.readPart(start, Math.min(start + upload.partSize, source.byteSize));
-        let attempt = 0;
-        while (true) {
-          try {
-            await request<{ part: { partNumber: number; byteSize: number } }>(
-              `/api/v1/resource-uploads/${encodeURIComponent(upload.id)}/parts/${partNumber}`,
-              {
-                method: "PUT",
-                headers: { "Content-Type": "application/octet-stream" },
-                body: chunk,
-              },
-            );
-            source.onPartUploaded?.(Math.min(partNumber * upload.partSize, source.byteSize));
-            break;
-          } catch (error) {
-            attempt += 1;
-            const retryable = !(error instanceof ApiRequestError)
-              || error.status === 408
-              || error.status === 429
-              || error.status >= 500;
-            if (!retryable || attempt >= 3) throw error;
-            await new Promise((resolve) => setTimeout(resolve, attempt * 250));
-          }
-        }
-      }
-      await source.onBeforeComplete?.();
-      return await request<ResourceResponse>(
-        `/api/v1/resource-uploads/${encodeURIComponent(upload.id)}/complete`,
-        { method: "POST", body: JSON.stringify({}) },
-      );
-    } catch (error) {
-      await request<{ ok: true }>(`/api/v1/resource-uploads/${encodeURIComponent(upload.id)}`, {
-        method: "DELETE",
-      }).catch(() => undefined);
-      throw error;
-    }
-  };
-
-  const uploadMemoResourceMultipart = (memoId: string, file: Blob) =>
-    uploadMemoResourceParts(memoId, {
-      filename: "name" in file && typeof file.name === "string" && file.name.trim()
-        ? file.name
-        : "attachment",
-      mimeType: file.type || "application/octet-stream",
-      byteSize: file.size,
-      readPart: async (start, end) => file.slice(start, end),
-    });
-
-  const createResourceMultipartSink = (upload: ResourceUploadResponse["upload"]) => {
-    let partNumber = 1;
-    let bufferedBytes = 0;
-    let receivedBytes = 0;
-    let chunks: ArrayBuffer[] = [];
-    let closed = false;
-
-    const abort = async () => {
-      if (closed) return;
-      closed = true;
-      chunks = [];
-      bufferedBytes = 0;
-      await request<{ ok: true }>(`/api/v1/resource-uploads/${encodeURIComponent(upload.id)}`, {
-        method: "DELETE",
-      }).catch(() => undefined);
-    };
-
-    const sendPart = async () => {
-      if (bufferedBytes === 0) return;
-      const body = new Blob(chunks, { type: "application/octet-stream" });
-      const currentPart = partNumber;
-      chunks = [];
-      bufferedBytes = 0;
-      let attempt = 0;
-      while (true) {
-        try {
-          await request<{ part: { partNumber: number; byteSize: number } }>(
-            `/api/v1/resource-uploads/${encodeURIComponent(upload.id)}/parts/${currentPart}`,
-            {
-              method: "PUT",
-              headers: { "Content-Type": "application/octet-stream" },
-              body,
-            },
-          );
-          partNumber += 1;
-          return;
-        } catch (error) {
-          attempt += 1;
-          const retryable = !(error instanceof ApiRequestError)
-            || error.status === 408
-            || error.status === 429
-            || error.status >= 500;
-          if (!retryable || attempt >= 3) throw error;
-          await new Promise((resolve) => setTimeout(resolve, attempt * 250));
-        }
-      }
-    };
-
-    return {
-      write: async (chunk: Uint8Array) => {
-        if (closed) throw new Error("Resource restore upload is closed");
-        let offset = 0;
-        while (offset < chunk.byteLength) {
-          const available = upload.partSize - bufferedBytes;
-          const length = Math.min(available, chunk.byteLength - offset);
-          const copy = new Uint8Array(length);
-          copy.set(chunk.subarray(offset, offset + length));
-          chunks.push(copy.buffer);
-          bufferedBytes += length;
-          receivedBytes += length;
-          offset += length;
-          if (bufferedBytes === upload.partSize) await sendPart();
-        }
-      },
-      close: async () => {
-        if (closed) throw new Error("Resource restore upload is closed");
-        if (receivedBytes !== upload.byteSize) {
-          await abort();
-          throw new Error(`Resource restore size mismatch: expected ${upload.byteSize}, received ${receivedBytes}`);
-        }
-        try {
-          await sendPart();
-          const result = await request<ResourceResponse>(
-            `/api/v1/resource-uploads/${encodeURIComponent(upload.id)}/complete`,
-            { method: "POST", body: JSON.stringify({}) },
-          );
-          closed = true;
-          return result;
-        } catch (error) {
-          await abort();
-          throw error;
-        }
-      },
-      abort,
-    };
-  };
-
-  const createJsonResourceRestoreSink = async (
-    resourceId: string,
-    metadata: JsonBackupMemo["resources"][number],
-  ) => {
-    const { upload } = await request<ResourceUploadResponse>(
-      `/api/v1/restores/json/resources/${encodeURIComponent(resourceId)}/uploads`,
-      { method: "POST", body: JSON.stringify(metadata) },
-    );
-    return createResourceMultipartSink(upload);
   };
 
   const runPreparedCompanion = async (
@@ -835,6 +560,44 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
     getNotebookShare: (id: string) => request<{ share: NotebookShare | null }>(`/api/v1/notebooks/${encodeURIComponent(id)}/share`),
     createNotebookShare: (id: string) => request<{ share: NotebookShare }>(`/api/v1/notebooks/${encodeURIComponent(id)}/share`, { method: "POST" }),
     revokeNotebookShare: (id: string) => request<{ ok: true }>(`/api/v1/notebooks/${encodeURIComponent(id)}/share`, { method: "DELETE" }),
+
+    listInternalShareRecipients: (q?: string) =>
+      request<{ recipients: InternalShareRecipient[] }>(`/api/v1/internal-shares/recipients${q ? `?q=${encodeURIComponent(q)}` : ""}`),
+    listMemoInternalShares: (memoId: string) =>
+      request<{ shares: InternalMemoShare[] }>(`/api/v1/memos/${encodeURIComponent(memoId)}/internal-shares`),
+    createMemoInternalShare: (memoId: string, input: { userId?: string; username?: string }) =>
+      request<{ share: InternalMemoShare }>(`/api/v1/memos/${encodeURIComponent(memoId)}/internal-shares`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+    revokeMemoInternalShare: (memoId: string, userId: string) =>
+      request<{ ok: true }>(`/api/v1/memos/${encodeURIComponent(memoId)}/internal-shares/${encodeURIComponent(userId)}`, {
+        method: "DELETE",
+      }),
+    listNotebookInternalShares: (notebookId: string) =>
+      request<{ shares: InternalNotebookShare[] }>(`/api/v1/notebooks/${encodeURIComponent(notebookId)}/internal-shares`),
+    createNotebookInternalShare: (notebookId: string, input: { userId?: string; username?: string }) =>
+      request<{ share: InternalNotebookShare }>(`/api/v1/notebooks/${encodeURIComponent(notebookId)}/internal-shares`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+    revokeNotebookInternalShare: (notebookId: string, userId: string) =>
+      request<{ ok: true }>(`/api/v1/notebooks/${encodeURIComponent(notebookId)}/internal-shares/${encodeURIComponent(userId)}`, {
+        method: "DELETE",
+      }),
+    listSharedWithMeNotebooks: () =>
+      request<{ notebooks: SharedWithMeNotebook[] }>("/api/v1/shared-with-me/notebooks"),
+    listSharedWithMeMemos: (input: { notebookId?: string | null; q?: string; limit?: number; cursor?: string | null } = {}) => {
+      const params = new URLSearchParams();
+      if (input.notebookId) params.set("notebookId", input.notebookId);
+      if (input.q) params.set("q", input.q);
+      if (input.limit !== undefined) params.set("limit", String(input.limit));
+      if (input.cursor) params.set("cursor", input.cursor);
+      const query = params.toString();
+      return request<{ memos: SharedWithMeMemoSummary[]; nextCursor: string | null }>(`/api/v1/shared-with-me/memos${query ? `?${query}` : ""}`);
+    },
+    getSharedWithMeMemo: (memoId: string) =>
+      request<{ memo: SharedWithMeMemoDetail }>(`/api/v1/shared-with-me/memos/${encodeURIComponent(memoId)}`),
 
     getPublicMemoShare: (token: string) =>
       request<PublicMemoShareResponse>(`/api/public/shares/${encodeURIComponent(token)}`),
@@ -1296,6 +1059,11 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
         body: JSON.stringify(payload),
       }),
 
+    deleteUser: (userId: string) =>
+      request<{ ok: true }>(`/api/v1/users/${encodeURIComponent(userId)}`, {
+        method: "DELETE",
+      }),
+
     logout: (options?: { signal?: AbortSignal }) =>
       request<{ ok: true }>("/api/v1/auth/logout", {
         signal: options?.signal,
@@ -1316,9 +1084,10 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       return request<SyncBootstrapResponse>(`/api/v1/sync/bootstrap${suffix}`);
     },
 
-    syncChanges: (params: { cursor: number; limit?: number }) => {
+    syncChanges: (params: { cursor: number; limit?: number; tableRecords?: boolean }) => {
       const search = new URLSearchParams({ cursor: String(params.cursor) });
       if (params.limit) search.set("limit", String(params.limit));
+      if (params.tableRecords) search.set("tableRecords", "1");
       return request<SyncChangesResponse>(`/api/v1/sync/changes?${search.toString()}`);
     },
 
@@ -1351,6 +1120,11 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
         method: "DELETE",
       }),
 
+    trashNotebook: (notebookId: string) =>
+      request<{ ok: true }>(`/api/v1/notebooks/${encodeURIComponent(notebookId)}/trash`, {
+        method: "POST",
+      }),
+
     restoreNotebook: (notebookId: string) =>
       request<NotebookResponse>(`/api/v1/notebooks/${encodeURIComponent(notebookId)}/restore`, {
         method: "POST",
@@ -1371,9 +1145,15 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
 
     listApiTokens: () => request<ListApiTokensResponse>("/api/v1/api-tokens"),
 
-    createApiToken: (payload: { name: string; scopes: string[]; expiresAt?: string | null }) =>
+    createApiToken: (payload: { name: string; scopes: string[]; expiresAt?: string | null; notebookAccess?: TokenNotebookAccess[] | null; notebookAccessLevel?: TokenNotebookAccessLevel }) =>
       request<CreatedApiToken>("/api/v1/api-tokens", {
         method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    updateApiToken: (tokenId: string, payload: { name?: string; scopes?: string[]; expiresAt?: string | null; notebookAccess?: TokenNotebookAccess[] | null; notebookAccessLevel?: TokenNotebookAccessLevel }) =>
+      request<ApiTokenUpdateResponse>(`/api/v1/api-tokens/${encodeURIComponent(tokenId)}`, {
+        method: "PATCH",
         body: JSON.stringify(payload),
       }),
 
@@ -1479,10 +1259,14 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       body: JSON.stringify(payload),
     }),
 
-    useTemplate: (templateId: string, notebookId: string, locale?: string) =>
+    useTemplate: (templateId: string, notebookId: string, locale?: string, timeZone?: string) =>
       request<MemoResponse>(`/api/v1/templates/${encodeURIComponent(templateId)}/use`, {
         method: "POST",
-        body: JSON.stringify(locale ? { notebookId, locale } : { notebookId }),
+        body: JSON.stringify({
+          notebookId,
+          ...(locale ? { locale } : {}),
+          ...(timeZone ? { timeZone } : {}),
+        }),
       }),
 
     deleteTemplate: (templateId: string) =>
@@ -1682,6 +1466,16 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
         body: JSON.stringify({}),
       }),
 
+    tableRecordChanges: (memoId: string, payload: { since: number; through?: number; after?: import("@edgeever/shared").TableChangeCursor }) =>
+      request<import("@edgeever/shared").TableChangesPage>(`/api/v1/memos/${encodeURIComponent(memoId)}/table/changes`, {
+        method: "POST", body: JSON.stringify(payload),
+      }),
+
+    updateTableRecords: (memoId: string, payload: import("@edgeever/shared").TableRowMutation) =>
+      request<{ receipt: import("@edgeever/shared").TableRowReceipt }>(`/api/v1/memos/${encodeURIComponent(memoId)}/table/records`, {
+        method: "PATCH", body: JSON.stringify(payload),
+      }),
+
     listMemoRevisions: (memoId: string) => request<ListMemoRevisionsResponse>(`/api/v1/memos/${encodeURIComponent(memoId)}/revisions`),
 
     restoreMemoRevision: (memoId: string, revisionId: string) =>
@@ -1698,17 +1492,7 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
         body: JSON.stringify({ filename }),
       }),
 
-    updateResourceContent: (resourceId: string, file: Blob, expectedContentHash: string) => {
-      const form = new FormData();
-      form.append("file", file);
-      form.append("expectedContentHash", expectedContentHash);
-      form.append("mimeType", file.type || "application/octet-stream");
-      if (file instanceof File) form.append("filename", file.name);
-      return request<ResourceResponse>(`/api/v1/resources/${encodeURIComponent(resourceId)}/blob`, {
-        method: "PUT",
-        body: form,
-      });
-    },
+    updateResourceContent: resources.updateResourceContent,
 
     deleteResource: (resourceId: string) =>
       request<{ ok: true }>(`/api/v1/resources/${encodeURIComponent(resourceId)}`, {
@@ -1735,49 +1519,18 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       return request<JsonBackupPage>(`/api/v1/backups/json?${search}`);
     },
 
-    restoreJsonNotebooks: (notebooks: JsonBackupNotebook[]) =>
-      request<{ ok: true }>("/api/v1/restores/json/notebooks", {
-        method: "POST",
-        body: JSON.stringify({ notebooks }),
-      }),
+    getJsonBackupState: () => request<BackupState>("/api/v1/backups/state"),
 
-    restoreJsonMemos: (memos: JsonBackupMemo[]) =>
-      request<{ ok: true }>("/api/v1/restores/json/memos", {
-        method: "POST",
-        body: JSON.stringify({ memos }),
-      }),
-
-    restoreJsonAiPrompts: (prompts: JsonBackupAiPrompt[]) =>
-      request<{ ok: true }>("/api/v1/restores/json/ai-prompts", {
-        method: "POST",
-        body: JSON.stringify({ prompts }),
-      }),
-
-    createJsonResourceRestoreSink,
-
-    restoreJsonResource: async (resourceId: string, metadata: JsonBackupMemo["resources"][number], file: Blob) => {
-      const sink = await createJsonResourceRestoreSink(resourceId, metadata);
-      const reader = file.stream().getReader();
-      try {
-        while (true) {
-          const next = await reader.read();
-          if (next.done) break;
-          await sink.write(next.value);
-        }
-        await sink.close();
-        return { ok: true as const };
-      } catch (error) {
-        await sink.abort();
-        throw error;
-      } finally {
-        reader.releaseLock();
-      }
+    getJsonBackupData: <T>(version: BackupVersion, query: Record<string, string>) => {
+      const search = new URLSearchParams({ ...query, identity: version.identity, revision: version.backupRevision });
+      return request<T>(`/api/v1/backups/data?${search}`);
     },
 
-    getResourceResponse: (resourceUrl: string, init?: RequestInit) =>
-      requestResourceResponse(resourceUrl, init),
-
-    getResourceBlob: (resourceUrl: string) => requestBlob(resourceUrl),
+    ...backupRestore,
+    getResourceMetadata: resources.getResourceMetadata,
+    getResourceUploadStatus: resources.getResourceUploadStatus,
+    getResourceResponse: resources.getResourceResponse,
+    getResourceBlob: resources.getResourceBlob,
 
     downloadGithubPluginAsset: (
       owner: string,
@@ -1821,6 +1574,24 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       };
     },
 
+    getCommunityPluginStats: async () => {
+      const { context, response } = await send("/api/v1/plugins/community-stats", undefined, { setJsonContentType: false });
+      if (response.status === 404) return null;
+      if (!response.ok) await throwRequestError(context, response, "Community plugin stats request failed");
+      return response.json() as Promise<unknown>;
+    },
+
+    getGithubPluginSubmissionMetadata: async (owner: string, repository: string, releaseTag: string) => {
+      const path = `/api/v1/plugins/github/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/releases/tags/${encodeURIComponent(releaseTag)}/submission-metadata`;
+      const { context, response } = await send(path, undefined, { setJsonContentType: false });
+      if (response.status === 404) return null;
+      if (!response.ok) await throwRequestError(context, response, "GitHub plugin submission metadata request failed");
+      return response.json() as Promise<{
+        licenseSpdx: string | null;
+        sourceRevision: string | null;
+      }>;
+    },
+
     getGithubPluginRelease: async (owner: string, repository: string, releaseTag: string) => {
       const path = `/api/v1/plugins/github/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/releases/tags/${encodeURIComponent(releaseTag)}`;
       const { context, response } = await send(path, undefined, { setJsonContentType: false });
@@ -1846,28 +1617,11 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       body: image,
     }),
 
-    uploadMemoResource: (memoId: string, file: Blob | FormData) => {
-      // Small files do not benefit from an upload session's three round trips.
-      // Keep large attachments on the bounded-memory, resumable path.
-      if (!(file instanceof FormData) && file.size > MAX_SINGLE_REQUEST_UPLOAD_BYTES) {
-        return uploadMemoResourceMultipart(memoId, file);
-      }
-      const form = file instanceof FormData ? file : new FormData();
-      if (!(file instanceof FormData)) {
-        const filename = "name" in file && typeof file.name === "string" && file.name.trim()
-          ? file.name
-          : "attachment";
-        form.append("file", file, filename);
-      }
-      return request<ResourceResponse>(`/api/v1/memos/${encodeURIComponent(memoId)}/resources`, {
-        method: "POST",
-        body: form,
-      });
-    },
+    uploadMemoResource: resources.uploadMemoResource,
 
     claimPosterRender: () => request<{ job: null | { id: string; memoId: string; expectedRevision: number; templateId: string | null; claimToken: string; expiresAt: string } }>("/api/v1/poster-render/claim", { method: "POST", body: "{}" }),
     completePosterRender: (id: string, input: { claimToken: string; document?: import("@edgeever/shared").PosterDocument; errorCode?: "render_failed" | "revision_conflict" | "client_timeout" }) => request<{ job: { status: string } }>(`/api/v1/poster-render/${encodeURIComponent(id)}/complete`, { method: "POST", body: JSON.stringify(input) }),
-    uploadMemoResourceParts,
+    uploadMemoResourceParts: resources.uploadMemoResourceParts,
 
     updateMemo: (
       memoId: string,
@@ -1926,15 +1680,276 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       request<{ success: true }>("/api/v1/demo/reset", {
         method: "POST",
       }),
+
+    listConnectorProviders: () =>
+      request<ConnectorProvidersResponse>("/api/v1/connectors/providers"),
+
+    listConnectors: () =>
+      request<ConnectorsListResponse>("/api/v1/connectors"),
+
+    createConnector: (payload: {
+      providerId: string;
+      name: string;
+      config?: Record<string, unknown>;
+      secrets?: Record<string, string>;
+      isEnabled?: boolean;
+    }) =>
+      request<{ connector: ConnectorRecordSummary }>("/api/v1/connectors", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    updateConnector: (
+      connectorId: string,
+      payload: {
+        name?: string;
+        config?: Record<string, unknown>;
+        secrets?: Record<string, string>;
+        isEnabled?: boolean;
+      },
+    ) =>
+      request<{ connector: ConnectorRecordSummary }>(`/api/v1/connectors/${encodeURIComponent(connectorId)}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }),
+
+    deleteConnector: (connectorId: string) =>
+      request<{ deleted: true }>(`/api/v1/connectors/${encodeURIComponent(connectorId)}`, {
+        method: "DELETE",
+      }),
+
+    testConnector: (connectorId: string) =>
+      request<{ ok: boolean; accountLabel?: string; detail?: string }>(
+        `/api/v1/connectors/${encodeURIComponent(connectorId)}/test`,
+        { method: "POST", body: "{}" },
+      ),
+
+    reportConnectorStatus: (
+      connectorId: string,
+      payload: { ok: boolean; accountLabel?: string | null; errorMessage?: string | null },
+    ) =>
+      request<{ ok: true }>(`/api/v1/connectors/${encodeURIComponent(connectorId)}/status`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    getConnectorDesktopCredentials: (connectorId: string) =>
+      request<ConnectorDesktopCredentials>(
+        `/api/v1/connectors/${encodeURIComponent(connectorId)}/desktop-credentials`,
+        { method: "POST", body: "{}" },
+      ),
+
+    browseConnector: (
+      connectorId: string,
+      payload: { query?: string; parentId?: string; cursor?: string; limit?: number } = {},
+    ) =>
+      request<ConnectorBrowseResponse>(`/api/v1/connectors/${encodeURIComponent(connectorId)}/browse`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    createConnectorBinding: (
+      connectorId: string,
+      payload: {
+        name: string;
+        direction?: ConnectorBindingDirection;
+        notebookId: string;
+        config?: Record<string, unknown>;
+        defaultTags?: string[];
+        scheduleCron?: string | null;
+        scheduleTimezone?: string;
+        executorDeviceId?: string | null;
+        missedRunPolicy?: "run-once" | "skip";
+        isEnabled?: boolean;
+      },
+    ) =>
+      request<{ binding: ConnectorBindingSummary }>(
+        `/api/v1/connectors/${encodeURIComponent(connectorId)}/bindings`,
+        { method: "POST", body: JSON.stringify(payload) },
+      ),
+
+    updateConnectorBinding: (
+      connectorId: string,
+      bindingId: string,
+      payload: {
+        name?: string;
+        direction?: ConnectorBindingDirection;
+        notebookId?: string;
+        config?: Record<string, unknown>;
+        defaultTags?: string[];
+        syncCursor?: string | null;
+        scheduleCron?: string | null;
+        scheduleTimezone?: string;
+        executorDeviceId?: string | null;
+        missedRunPolicy?: "run-once" | "skip";
+        isEnabled?: boolean;
+      },
+    ) =>
+      request<{ binding: ConnectorBindingSummary }>(
+        `/api/v1/connectors/${encodeURIComponent(connectorId)}/bindings/${encodeURIComponent(bindingId)}`,
+        { method: "PATCH", body: JSON.stringify(payload) },
+      ),
+
+    deleteConnectorBinding: (connectorId: string, bindingId: string) =>
+      request<{ deleted: true }>(
+        `/api/v1/connectors/${encodeURIComponent(connectorId)}/bindings/${encodeURIComponent(bindingId)}`,
+        { method: "DELETE" },
+      ),
+
+    runConnectorBinding: (
+      connectorId: string,
+      bindingId: string,
+      payload: { selectedExternalIds?: string[]; limit?: number; pullOnly?: boolean; ignoreCursor?: boolean } = {},
+    ) =>
+      request<ConnectorIngestResponse>(
+        `/api/v1/connectors/${encodeURIComponent(connectorId)}/bindings/${encodeURIComponent(bindingId)}/run`,
+        { method: "POST", body: JSON.stringify(payload) },
+      ),
+
+    claimConnectorBindingRun: (
+      connectorId: string,
+      bindingId: string,
+      payload: { scheduledFor: string; executorDeviceId: string },
+    ) =>
+      request<{ run: ConnectorRunSummary }>(
+        `/api/v1/connectors/${encodeURIComponent(connectorId)}/bindings/${encodeURIComponent(bindingId)}/claim`,
+        { method: "POST", body: JSON.stringify(payload) },
+      ),
+
+    ingestConnectorBindingDocuments: (
+      connectorId: string,
+      bindingId: string,
+      payload: {
+        runId?: string;
+        triggerType?: "manual" | "scheduled";
+        executorDeviceId?: string | null;
+        documents: import("@edgeever/connectors").ConnectorDocument[];
+        nextCursor?: string | null;
+        keepOpen?: boolean;
+      },
+    ) =>
+      request<ConnectorIngestResponse>(
+        `/api/v1/connectors/${encodeURIComponent(connectorId)}/bindings/${encodeURIComponent(bindingId)}/ingest`,
+        { method: "POST", body: JSON.stringify(payload) },
+      ),
+
+    listConnectorBindingPushCandidates: (
+      connectorId: string,
+      bindingId: string,
+      options: { limit?: number } = {},
+    ) => {
+      const query = options.limit ? `?limit=${encodeURIComponent(String(options.limit))}` : "";
+      return request<ConnectorBindingPushCandidatesResponse>(
+        `/api/v1/connectors/${encodeURIComponent(connectorId)}/bindings/${encodeURIComponent(bindingId)}/push-candidates${query}`,
+      );
+    },
+
+    applyConnectorBindingPushResults: (
+      connectorId: string,
+      bindingId: string,
+      payload: {
+        runId?: string;
+        triggerType?: "manual" | "scheduled";
+        executorDeviceId?: string | null;
+        results: Array<{
+          memoId: string;
+          externalId?: string | null;
+          externalUrl?: string | null;
+          revision?: string | null;
+          updatedAt?: string | null;
+          created?: boolean;
+          status: "pushed" | "conflict" | "failed";
+          conflictRemoteRevision?: string | null;
+          errorMessage?: string | null;
+        }>;
+        nextCursor?: string | null;
+      },
+    ) =>
+      request<ConnectorIngestResponse>(
+        `/api/v1/connectors/${encodeURIComponent(connectorId)}/bindings/${encodeURIComponent(bindingId)}/push-results`,
+        { method: "POST", body: JSON.stringify(payload) },
+      ),
+
+    finishConnectorBindingRun: (
+      connectorId: string,
+      bindingId: string,
+      runId: string,
+      payload: {
+        status: "succeeded" | "failed";
+        executorDeviceId?: string | null;
+        itemsFetched?: number;
+        itemsCreated?: number;
+        itemsUpdated?: number;
+        itemsSkipped?: number;
+        itemsPushed?: number;
+        itemsConflicted?: number;
+        nextCursor?: string | null;
+        errorMessage?: string | null;
+      },
+    ) =>
+      request<{ run: ConnectorRunSummary }>(
+        `/api/v1/connectors/${encodeURIComponent(connectorId)}/bindings/${encodeURIComponent(bindingId)}/runs/${encodeURIComponent(runId)}/finish`,
+        { method: "POST", body: JSON.stringify(payload) },
+      ),
+
+    listConnectorRuns: (connectorId: string) =>
+      request<{ runs: ConnectorRunSummary[] }>(
+        `/api/v1/connectors/${encodeURIComponent(connectorId)}/runs`,
+      ),
+
+    listMemoConnectorLinks: (memoId: string) =>
+      request<{ links: ConnectorMemoLinkSummary[] }>(
+        `/api/v1/memos/${encodeURIComponent(memoId)}/connector-links`,
+      ),
+
+    pushMemoToConnector: (
+      memoId: string,
+      connectorId: string,
+      payload: { targetExternalId?: string; force?: boolean; targetConfig?: Record<string, unknown> } = {},
+    ) =>
+      request<ConnectorPushResponse>(
+        `/api/v1/memos/${encodeURIComponent(memoId)}/connectors/${encodeURIComponent(connectorId)}/push`,
+        { method: "POST", body: JSON.stringify(payload) },
+      ),
+
+    recordMemoConnectorLink: (
+      memoId: string,
+      connectorId: string,
+      payload: {
+        externalId: string;
+        externalUrl?: string | null;
+        revision?: string | null;
+        updatedAt?: string | null;
+        created?: boolean;
+        executorDeviceId?: string | null;
+      },
+    ) =>
+      request<ConnectorPushResponse>(
+        `/api/v1/memos/${encodeURIComponent(memoId)}/connectors/${encodeURIComponent(connectorId)}/link`,
+        { method: "POST", body: JSON.stringify(payload) },
+      ),
+
+    pullMemoFromConnector: (
+      memoId: string,
+      connectorId: string,
+      payload: { targetExternalId?: string; force?: boolean } = {},
+    ) =>
+      request<ConnectorMemoPullResponse>(
+        `/api/v1/memos/${encodeURIComponent(memoId)}/connectors/${encodeURIComponent(connectorId)}/pull`,
+        { method: "POST", body: JSON.stringify(payload) },
+      ),
+
+    applyMemoConnectorPull: (
+      memoId: string,
+      connectorId: string,
+      payload: {
+        document: import("@edgeever/connectors").ConnectorDocument;
+        executorDeviceId?: string | null;
+      },
+    ) =>
+      request<ConnectorMemoPullResponse>(
+        `/api/v1/memos/${encodeURIComponent(memoId)}/connectors/${encodeURIComponent(connectorId)}/pull-apply`,
+        { method: "POST", body: JSON.stringify(payload) },
+      ),
   };
 };
-
-const normalizeBaseUrl = (value?: string) => {
-  if (!value) {
-    return "";
-  }
-
-  return value.replace(/\/+$/, "");
-};
-
-const isAbsoluteHttpUrl = (value: string) => /^https?:\/\//i.test(value);

@@ -5,6 +5,7 @@ import {
   readGithubLatestReleaseManifestText,
   readGithubReleaseByTag,
   readGithubRepositoryManifestText,
+  readGithubSubmissionMetadata,
 } from "./plugin-distribution-routes.ts";
 
 describe("GitHub plugin release asset proxy", () => {
@@ -322,4 +323,60 @@ describe("GitHub plugin release asset proxy", () => {
       }],
     });
   });
+
+  test("resolves submission licenseSpdx and sourceRevision with git smart HTTP and raw LICENSE fallbacks", async () => {
+    const tagObjectSha = "1".repeat(40);
+    const commitSha = "2".repeat(40);
+    const metadata = await readGithubSubmissionMetadata({
+      owner: "example",
+      repository: "edgeever-plugin",
+      releaseTag: "v1.2.3",
+      request: async (input) => {
+        const url = String(input);
+        if (url === "https://api.github.com/repos/example/edgeever-plugin/git/ref/tags/v1.2.3") {
+          return new Response("rate limited", { status: 403 });
+        }
+        if (url === "https://github.com/example/edgeever-plugin.git/info/refs?service=git-upload-pack") {
+          return new Response(
+            `001e# service=git-upload-pack\n0000003f${tagObjectSha} refs/tags/v1.2.3\n0042${commitSha} refs/tags/v1.2.3^{}\n0000`,
+            { status: 200 },
+          );
+        }
+        if (url === "https://api.github.com/repos/example/edgeever-plugin/license") {
+          return new Response("rate limited", { status: 403 });
+        }
+        if (url === `https://raw.githubusercontent.com/example/edgeever-plugin/${commitSha}/LICENSE`) {
+          return new Response("MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy", { status: 200 });
+        }
+        return new Response("missing", { status: 404 });
+      },
+    });
+    expect(metadata).toEqual({
+      licenseSpdx: "MIT",
+      sourceRevision: commitSha,
+    });
+  });
+});
+
+test("coalesces concurrent public manifest lookups before writing the existing cache", async () => {
+  const { Hono } = await import("hono");
+  const { registerPluginDistributionRoutes } = await import("./plugin-distribution-routes.ts");
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    await new Promise(resolve => setTimeout(resolve, 10));
+    return new Response('{"id":"quota-audit","version":"1.0.0"}');
+  };
+  try {
+    const app = new Hono(); registerPluginDistributionRoutes(app);
+    const responses = await Promise.all(Array.from({ length: 20 }, () => app.request("/api/v1/plugins/github/quota-audit/concurrent-manifest/manifest")));
+    expect(responses.every(response => response.status === 200)).toBe(true);
+    expect(calls).toBe(1);
+    await app.request("/api/v1/plugins/github/quota-audit/different-repository/manifest");
+    expect(calls).toBe(2);
+    const asset = await app.request("/api/v1/plugins/github/quota-audit/assets-cache/assets/1234/main.js");
+    expect(asset.status).toBe(200);
+    expect(asset.headers.get("Cache-Control")).toBe("private, max-age=86400, immutable");
+  } finally { globalThis.fetch = original; }
 });

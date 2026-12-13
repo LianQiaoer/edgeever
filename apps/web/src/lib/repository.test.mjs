@@ -7,7 +7,7 @@ globalThis.IDBKeyRange = IDBKeyRange;
 const { localDb } = await import("./local-db.ts");
 const { api } = await import("./api.ts");
 const { createWebRepository } = await import("./repository.ts");
-const { createLocalMemo, putLocalMemo } = await import("./local-mirror.ts");
+const { createLocalMemo, getLocalMemo, putLocalMemo } = await import("./local-mirror.ts");
 const { NOTEBOOK_LIST_REFRESHED_EVENT } = await import("./sync-events.ts");
 
 const installTestWindow = ({ hostname = "localhost" } = {}) => {
@@ -717,6 +717,30 @@ describe("web repository notebooks", () => {
     }
   });
 
+  test("waits for the background refresh if the startup target is absent from a warm cache", async () => {
+    const restoreNetwork = installNetwork({ online: true });
+    const cached = notebookFixture("nb-cached");
+    const target = notebookFixture("nb-startup");
+    await localDb.notebooks.put({ ...cached, scope: SCOPE });
+    let resolveRemote;
+    const remote = new Promise((resolve) => { resolveRemote = resolve; });
+    const listNotebooks = mock(() => remote);
+    const restoreApi = stubApi({ listNotebooks });
+    try {
+      const pending = createWebRepository(SCOPE).listNotebooks(target.id);
+      let finished = false;
+      void pending.then(() => { finished = true; });
+      await tick(20);
+      expect(finished).toBe(false);
+      resolveRemote({ notebooks: [cached, target] });
+      expect((await pending).notebooks.map(({ id }) => id)).toContain(target.id);
+      expect(listNotebooks).toHaveBeenCalledTimes(1);
+    } finally {
+      restoreApi();
+      restoreNetwork();
+    }
+  });
+
   test("loads notebooks from the server on a cold mirror without resurrecting a pending delete", async () => {
     const restoreNetwork = installNetwork({ online: true });
     await localDb.syncQueue.put({
@@ -730,6 +754,9 @@ describe("web repository notebooks", () => {
       expect(result.notebooks.map((notebook) => notebook.id)).toEqual(["nb-kept", "nb-deleted"]);
       expect(await localDb.notebooks.get([SCOPE, "nb-kept"])).toBeDefined();
       expect(await localDb.notebooks.get([SCOPE, "nb-deleted"])).toBeUndefined();
+      await localDb.notebooks.delete([SCOPE, "nb-kept"]);
+      const startupCatalog = await createWebRepository(SCOPE).listNotebooks("nb-deleted");
+      expect(startupCatalog.notebooks.map(({ id }) => id)).toEqual(["nb-kept"]);
     } finally {
       restoreApi();
       restoreNetwork();
@@ -768,6 +795,28 @@ describe("web repository notebooks", () => {
       expect(calls).toBe(0);
     } finally {
       restoreApi();
+      restoreNetwork();
+    }
+  });
+
+  test("only marks notebooks with an outstanding create in this workspace, even offline", async () => {
+    const restoreNetwork = installNetwork({ online: false });
+    try {
+      const repository = createWebRepository(SCOPE);
+      const { notebook: pending } = await repository.createNotebook({ name: "Pending" });
+      const restoredIds = ["local_restored", "nb_local_restored"];
+      await localDb.notebooks.bulkPut(restoredIds.map((id) => ({ ...notebookFixture(id), scope: SCOPE })));
+      await repository.updateNotebook(restoredIds[0], { name: "Renamed" });
+      const { notebook: other } = await createWebRepository("other-scope").createNotebook({ name: "Other" });
+      await localDb.notebooks.put({ ...notebookFixture(other.id), scope: SCOPE });
+      const action = await queuedAction("notebook.create", pending.id);
+      for (const status of ["pending", "syncing", "error", "conflict"]) {
+        await localDb.syncQueue.update(action.id, { status });
+        const { notebooks } = await repository.listNotebooks();
+        expect(notebooks.map(({ id }) => id).sort()).toEqual([...restoredIds, other.id, pending.id].sort());
+        expect(notebooks.filter((book) => book.pendingCreation).map(({ id }) => id)).toEqual([pending.id]);
+      }
+    } finally {
       restoreNetwork();
     }
   });
@@ -835,6 +884,30 @@ describe("web repository notebooks", () => {
       await expect(repository.deleteNotebook("nb-full")).rejects.toThrow("notebook_not_empty");
       expect(await queuedAction("notebook.delete", "nb-full")).toBeUndefined();
       expect(await localDb.notebooks.get([SCOPE, "nb-full"])).toBeDefined();
+    } finally {
+      restoreNetwork();
+    }
+  });
+
+  test("moves a notebook tree's local notes to trash offline and leaves unrelated notes alone", async () => {
+    const restoreNetwork = installNetwork({ online: false });
+    try {
+      await localDb.notebooks.bulkPut([
+        { ...notebookFixture("nb_inbox", { slug: "inbox" }), scope: SCOPE },
+        { ...notebookFixture("nb-parent"), scope: SCOPE },
+        { ...notebookFixture("nb-child", { parentId: "nb-parent" }), scope: SCOPE },
+      ]);
+      const note = await createLocalMemo(SCOPE, { notebookId: "nb-child", contentMarkdown: "Keep this content" });
+      const outside = await createLocalMemo(SCOPE, { notebookId: "nb_inbox" });
+      const repository = createWebRepository(SCOPE);
+
+      expect(await repository.trashNotebook("nb-parent")).toEqual({ ok: true });
+      expect((await repository.listNotebooks()).notebooks.map(({ id }) => id)).toEqual(["nb_inbox"]);
+      expect((await getLocalMemo(SCOPE, note.id))).toMatchObject({ isDeleted: true, contentMarkdown: "Keep this content" });
+      expect((await getLocalMemo(SCOPE, outside.id)).isDeleted).toBe(false);
+      expect((await queuedAction("notebook.trash", "nb-parent")).payload)
+        .toEqual({ notebookId: "nb-parent", notebookIds: ["nb-child", "nb-parent"] });
+      expect((await repository.restoreMemo(note.id)).memo).toMatchObject({ isDeleted: false, notebookId: "nb_inbox" });
     } finally {
       restoreNetwork();
     }
@@ -931,13 +1004,29 @@ describe("web repository templates", () => {
     }
   });
 
+  test("renders template title variables locally when creating a memo from a mirrored template", async () => {
+    const restoreNetwork = installNetwork({ online: true });
+    await localDb.templates.put({
+      ...templateFixture("template-vars"),
+      name: "每日反思",
+      title: "{{date}} {{title}} 第 {{周次}} 周",
+      scope: SCOPE,
+    });
+    try {
+      const { memo } = await createWebRepository(SCOPE).useTemplate("template-vars", "nb-1", "zh-CN", "Asia/Shanghai");
+      expect(memo.title).toMatch(/^\d{4}-\d{2}-\d{2} 每日反思 第 \d{1,2} 周$/);
+    } finally {
+      restoreNetwork();
+    }
+  });
+
   test("uses an unmirrored template on the server online and refuses offline", async () => {
     let restoreNetwork = installNetwork({ online: true });
     const calls = [];
     const restoreApi = stubApi({ useTemplate: async (...args) => { calls.push(args); return { memo: remoteMemoFixture("memo-from-template") }; } });
     try {
-      expect((await createWebRepository(SCOPE).useTemplate("template-remote", "nb-1", "pl-PL")).memo.id).toBe("memo-from-template");
-      expect(calls).toEqual([["template-remote", "nb-1", "pl-PL"]]);
+      expect((await createWebRepository(SCOPE).useTemplate("template-remote", "nb-1", "pl-PL", "Europe/Warsaw")).memo.id).toBe("memo-from-template");
+      expect(calls).toEqual([["template-remote", "nb-1", "pl-PL", "Europe/Warsaw"]]);
       expect(await localDb.memos.get([SCOPE, "memo-from-template"])).toBeDefined();
       restoreNetwork();
       restoreNetwork = installNetwork({ online: false });
@@ -1084,6 +1173,41 @@ describe("web repository resources", () => {
     }
   });
 
+  test("preserves the server-wide summary across cached loads and emits refresh updates on web", async () => {
+    const restoreNetwork = installNetwork({ online: true });
+    const restoreWindow = installTestWindow();
+    const storageMap = new Map();
+    globalThis.window.localStorage = {
+      getItem: (key) => storageMap.get(key) ?? null,
+      setItem: (key, value) => { storageMap.set(key, value); },
+      removeItem: (key) => { storageMap.delete(key); },
+    };
+    const refreshed = [];
+    window.addEventListener("edgeever:resources-refreshed", (event) => {
+      refreshed.push(event.detail);
+    });
+    const serverSummary = { totalCount: 1200, totalBytes: 24000, imageCount: 900, attachmentCount: 300 };
+    const restoreApi = stubApi({
+      listResources: async () => ({ resources: [resourceFixture("res-1")], summary: serverSummary }),
+    });
+    try {
+      const repository = createWebRepository(SCOPE);
+      const cold = await repository.listResources();
+      expect(cold.summary).toEqual(serverSummary);
+
+      await localDb.resources.put({ ...resourceFixture("local_resource_pending", { byteSize: 50, kind: "image" }), scope: SCOPE });
+      const warm = await repository.listResources();
+      expect(warm.summary).toEqual({ totalCount: 1201, totalBytes: 24050, imageCount: 901, attachmentCount: 300 });
+      await tick(10);
+      expect(refreshed).toHaveLength(1);
+      expect(refreshed[0].summary).toEqual({ totalCount: 1201, totalBytes: 24050, imageCount: 901, attachmentCount: 300 });
+    } finally {
+      restoreApi();
+      restoreWindow();
+      restoreNetwork();
+    }
+  });
+
   test("renames and deletes synced attachments on the server and in the mirror", async () => {
     const restoreNetwork = installNetwork({ online: true });
     const fakeCaches = installFakeCaches();
@@ -1194,6 +1318,59 @@ describe("web repository tags and batch note actions", () => {
     try {
       await expect(createWebRepository(SCOPE).duplicateMemo("memo-1")).rejects.toThrow("memo_duplicate_offline");
     } finally {
+      restoreNetwork();
+    }
+  });
+
+  test("resolveMemoLinks serves localDb hits without remote reads, caches missing checks, and keeps offline missing links non-invalid", async () => {
+    const { ApiRequestError } = await import("@edgeever/client");
+    const { clearNoteLinkValidationCache } = await import("./note-link-validation.ts");
+    clearNoteLinkValidationCache();
+    let restoreNetwork = installNetwork({ online: true });
+
+    const active = await createLocalMemo(SCOPE, { notebookId: "nb-1", title: "Active Note", contentMarkdown: "Body text" });
+    const trashed = await createLocalMemo(SCOPE, { notebookId: "nb-1", title: "Trashed Note", contentMarkdown: "Old" });
+    await putLocalMemo(SCOPE, { ...trashed, isDeleted: true });
+
+    const remoteCalls = [];
+    const restoreApi = stubApi({
+      getMemo: async (id) => {
+        remoteCalls.push(id);
+        if (id === "memo-missing") throw new ApiRequestError("Not found", 404, "not_found");
+        if (id === active.id) return { memo: { ...active, isDeleted: true } };
+        return { memo: remoteMemoFixture(id, { title: "Remote Only" }) };
+      },
+    });
+
+    try {
+      const repository = createWebRepository(SCOPE);
+
+      // 1) Local valid and trashed memos resolve with zero remote reads; missing memo hits remote once.
+      const first = await repository.resolveMemoLinks([active.id, trashed.id, "memo-missing", active.id]);
+      expect(first[active.id]?.status).toBe("valid");
+      expect(first[trashed.id]).toEqual({ status: "invalid", reason: "deleted" });
+      expect(first["memo-missing"]).toEqual({ status: "invalid", reason: "not_found" });
+      expect(remoteCalls).toEqual(["memo-missing"]);
+
+      // 2) Second render reuses session cache for missing memo -> still zero additional remote reads.
+      const second = await repository.resolveMemoLinks([active.id, "memo-missing"]);
+      expect(second[active.id]?.status).toBe("valid");
+      expect(second["memo-missing"]).toEqual({ status: "invalid", reason: "not_found" });
+      expect(remoteCalls).toEqual(["memo-missing"]);
+
+      // 3) fresh: true (pre-insert verification) bypasses local cache and catches remote deletion.
+      const freshCheck = await repository.resolveMemoLinks([active.id], { fresh: true });
+      expect(freshCheck[active.id]).toEqual({ status: "invalid", reason: "deleted" });
+      expect(remoteCalls).toEqual(["memo-missing", active.id]);
+
+      // 4) Offline missing memo reports offline instead of false invalid.
+      restoreNetwork();
+      restoreNetwork = installNetwork({ online: false });
+      const offlineResult = await repository.resolveMemoLinks(["memo-unseen-offline"]);
+      expect(offlineResult["memo-unseen-offline"]).toEqual({ status: "offline" });
+    } finally {
+      clearNoteLinkValidationCache();
+      restoreApi();
       restoreNetwork();
     }
   });

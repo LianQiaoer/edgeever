@@ -1,6 +1,11 @@
 import type { Hono } from "hono";
+import { resolveGithubSubmissionMetadata } from "@edgeever/shared/community-plugin-submission-metadata";
 import type { AppEnv } from "./api-context";
-import { fetchCommunityRegistryRelease } from "./community-registry-proxy";
+import {
+  fetchCommunityPluginStats,
+  fetchCommunityRegistryRelease,
+  resolveCommunityRegistryUrl,
+} from "./community-registry-proxy";
 import { apiError, badRequest, notFound } from "./http-errors";
 
 const GITHUB_API_VERSION = "2022-11-28";
@@ -248,6 +253,30 @@ export const readGithubReleaseByTag = async ({
   };
 };
 
+export const readGithubSubmissionMetadata = async ({
+  owner,
+  repository,
+  releaseTag,
+  request = fetch,
+}: {
+  owner: string;
+  repository: string;
+  releaseTag: string;
+  request?: typeof fetch;
+}) => {
+  if (!hasValidRepositoryCoordinates(owner, repository) || !RELEASE_TAG_PATTERN.test(releaseTag)) {
+    throw new Error("Invalid GitHub release coordinates.");
+  }
+  return resolveGithubSubmissionMetadata({
+    owner,
+    repository,
+    releaseTag,
+    request,
+    extraHeaders: { "User-Agent": "EdgeEver" },
+    allowGitSmartHttpFallback: true,
+  });
+};
+
 const githubUpstreamError = (context: Parameters<typeof apiError>[0], error: unknown) => {
   if (error instanceof GithubUpstreamError && error.status === 404) return notFound(context, error.message);
   return apiError(
@@ -331,6 +360,7 @@ export const downloadGithubReleaseAssetByTag = async ({
 const PLUGIN_MANIFEST_CACHE_TTL_MS = 300_000;
 const PLUGIN_MANIFEST_CACHE_LIMIT = 64;
 const pluginManifestMemoryCache = new Map<string, { text: string; expiresAt: number }>();
+const pluginManifestRequests = new Map<string, Promise<string>>();
 
 const readCachedPluginManifest = (key: string) => {
   const entry = pluginManifestMemoryCache.get(key);
@@ -350,6 +380,19 @@ const writeCachedPluginManifest = (key: string, text: string) => {
   pluginManifestMemoryCache.set(key, { text, expiresAt: Date.now() + PLUGIN_MANIFEST_CACHE_TTL_MS });
 };
 
+const loadCachedPluginManifest = (key: string, load: () => Promise<string>) => {
+  const cached = readCachedPluginManifest(key);
+  if (cached !== null) return Promise.resolve(cached);
+  const pending = pluginManifestRequests.get(key);
+  if (pending) return pending;
+  const request = Promise.resolve().then(load).then(text => {
+    writeCachedPluginManifest(key, text);
+    return text;
+  }).finally(() => { pluginManifestRequests.delete(key); });
+  pluginManifestRequests.set(key, request);
+  return request;
+};
+
 const respondWithGithubManifestText = (
   context: { text: (body: string, status: number, headers: Record<string, string>) => Response },
   text: string,
@@ -360,12 +403,22 @@ const respondWithGithubManifestText = (
 
 export const registerPluginDistributionRoutes = (app: Hono<AppEnv>) => {
   app.get("/api/v1/plugins/community-registry", async (context) => {
-    const configured = context.env.EDGE_EVER_COMMUNITY_REGISTRY_URL;
-    if (!configured?.trim()) return notFound(context, "Community registry is not configured.");
+    let registryUrl: URL | null;
+    try {
+      registryUrl = resolveCommunityRegistryUrl(context.env.EDGE_EVER_COMMUNITY_REGISTRY_URL);
+    } catch (error) {
+      return apiError(
+        context,
+        "community_registry_unavailable",
+        error instanceof Error ? error.message : "Community registry URL is invalid.",
+        502,
+      );
+    }
+    if (!registryUrl) return notFound(context, "Community registry is disabled.");
     try {
       const transport = context.env.publicNetworkFetch;
       const release = await fetchCommunityRegistryRelease({
-        registryUrl: configured,
+        registryUrl: registryUrl.href,
         request: (input, init) => {
           if (!transport) return fetch(input, init);
           const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -387,6 +440,44 @@ export const registerPluginDistributionRoutes = (app: Hono<AppEnv>) => {
     }
   });
 
+  app.get("/api/v1/plugins/community-stats", async (context) => {
+    let registryUrl: URL | null;
+    try {
+      registryUrl = resolveCommunityRegistryUrl(context.env.EDGE_EVER_COMMUNITY_REGISTRY_URL);
+    } catch (error) {
+      return apiError(
+        context,
+        "community_stats_unavailable",
+        error instanceof Error ? error.message : "Community registry URL is invalid.",
+        502,
+      );
+    }
+    if (!registryUrl) return notFound(context, "Community plugin stats are disabled.");
+    try {
+      const transport = context.env.publicNetworkFetch;
+      const stats = await fetchCommunityPluginStats({
+        registryUrl: registryUrl.href,
+        request: (input, init) => {
+          if (!transport) return fetch(input, init);
+          const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          return transport(target, init ?? {});
+        },
+      });
+      if (!stats) return notFound(context, "Community plugin stats are not available.");
+      return context.body(stats.statsBytes, 200, {
+        "Cache-Control": "private, max-age=300",
+        "Content-Type": "application/json; charset=utf-8",
+      });
+    } catch (error) {
+      return apiError(
+        context,
+        "community_stats_unavailable",
+        error instanceof Error ? error.message : "Community plugin stats are unavailable.",
+        502,
+      );
+    }
+  });
+
   app.get("/api/v1/plugins/github/:owner/:repository/latest-manifest", async (context) => {
     const owner = context.req.param("owner");
     const repository = context.req.param("repository");
@@ -394,11 +485,8 @@ export const registerPluginDistributionRoutes = (app: Hono<AppEnv>) => {
       return badRequest(context, "Invalid GitHub repository coordinates.");
     }
     const cacheKey = `latest:${owner}/${repository}`;
-    const cached = readCachedPluginManifest(cacheKey);
-    if (cached) return respondWithGithubManifestText(context, cached);
     try {
-      const text = await readGithubLatestReleaseManifestText({ owner, repository });
-      writeCachedPluginManifest(cacheKey, text);
+      const text = await loadCachedPluginManifest(cacheKey, () => readGithubLatestReleaseManifestText({ owner, repository }));
       return respondWithGithubManifestText(context, text);
     } catch (error) {
       return githubUpstreamError(context, error);
@@ -412,12 +500,25 @@ export const registerPluginDistributionRoutes = (app: Hono<AppEnv>) => {
       return badRequest(context, "Invalid GitHub repository coordinates.");
     }
     const cacheKey = `branch:${owner}/${repository}`;
-    const cached = readCachedPluginManifest(cacheKey);
-    if (cached) return respondWithGithubManifestText(context, cached);
     try {
-      const text = await readGithubRepositoryManifestText({ owner, repository });
-      writeCachedPluginManifest(cacheKey, text);
+      const text = await loadCachedPluginManifest(cacheKey, () => readGithubRepositoryManifestText({ owner, repository }));
       return respondWithGithubManifestText(context, text);
+    } catch (error) {
+      return githubUpstreamError(context, error);
+    }
+  });
+
+  app.get("/api/v1/plugins/github/:owner/:repository/releases/tags/:releaseTag/submission-metadata", async (context) => {
+    const owner = context.req.param("owner");
+    const repository = context.req.param("repository");
+    const releaseTag = context.req.param("releaseTag");
+    if (!hasValidRepositoryCoordinates(owner, repository) || !RELEASE_TAG_PATTERN.test(releaseTag)) {
+      return badRequest(context, "Invalid GitHub release coordinates.");
+    }
+    try {
+      const metadata = await readGithubSubmissionMetadata({ owner, repository, releaseTag });
+      context.header("Cache-Control", "private, max-age=60");
+      return context.json(metadata);
     } catch (error) {
       return githubUpstreamError(context, error);
     }
@@ -491,7 +592,7 @@ export const registerPluginDistributionRoutes = (app: Hono<AppEnv>) => {
         assetName: assetName as SupportedPluginAssetName,
       });
       return context.body(buffer, 200, {
-        "Cache-Control": "private, max-age=300",
+        "Cache-Control": "private, max-age=86400, immutable",
         "Content-Type": "application/octet-stream",
       });
     } catch (error) {

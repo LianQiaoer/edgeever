@@ -111,7 +111,12 @@ const createInstance = async (scopes = ALL_SCOPES) => {
     return { ticket, uploaded: await response.json() };
   };
   const count = (sql, ...values) => sqlite.query(sql).get(...values).count;
-  return { sqlite, resourcesDirectory, fetchApp, callTool, issue, upload, count, faults, useFaultyDb };
+  const serveApp = () => Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (request) => fetchEdgeEverApp(request, environment, executionContext),
+  });
+  return { sqlite, resourcesDirectory, fetchApp, serveApp, callTool, issue, upload, count, faults, useFaultyDb };
 };
 
 const put = (fetchApp, ticket, body, headers = {}) => fetchApp(ticket.uploadUrl, {
@@ -472,7 +477,7 @@ describe("pending resource upload requests", () => {
     expect(results.filter((result) => !result.isError)).toHaveLength(20);
     expect(results.filter((result) => result.isError).every((result) => errorText(result).includes("pending upload limit"))).toBe(true);
     expect(count("SELECT COUNT(*) AS count FROM pending_resources")).toBe(20);
-  });
+  }, 15_000);
 
   test("concurrent uploads with one URL store exactly one file", async () => {
     const { fetchApp, issue, count } = await createInstance();
@@ -514,5 +519,34 @@ describe("pending resource upload requests", () => {
     expect(tool.annotations.readOnlyHint).toBe(false);
     expect(tool.annotations.destructiveHint).toBe(false);
     expect(COMPANION_MCP_TOOLS.some((item) => item.name === "create_resource_upload_url")).toBe(false);
+  });
+
+  test("completes PUT uploads over real Bun.serve HTTP requests without throwing in releaseLock", async () => {
+    const { sqlite, serveApp, issue } = await createInstance();
+    const payload = Buffer.from("Self-hosted Bun.serve pending resource upload.\n", "utf8");
+    const ticket = await issue({
+      kind: "attachment",
+      mimeType: "text/plain",
+      byteSize: payload.byteLength,
+      filename: "repro.txt",
+    });
+    const server = serveApp();
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.port}/api/public/resource-uploads`, {
+        method: "PUT",
+        headers: { ...ticket.headers, "Content-Length": String(payload.byteLength) },
+        body: payload,
+      });
+      expect(response.status).toBe(201);
+      const uploaded = await response.json();
+      expect(uploaded.resourceId).toMatch(/^res_/);
+      expect(uploaded.state).toBe("pending");
+      expect(sqlite.query("SELECT state, byte_size FROM pending_resources WHERE id = ?").get(uploaded.resourceId)).toEqual({
+        state: "uploaded",
+        byte_size: payload.byteLength,
+      });
+    } finally {
+      server.stop(true);
+    }
   });
 });

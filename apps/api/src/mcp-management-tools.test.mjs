@@ -1,8 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { globSync, readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { claimPosterRender } from "./poster-render-service";
 import { registerPosterRenderRoutes } from "./poster-render-routes";
+import { PosterRenderEvents } from "./cloudflare-poster-render-events";
+import { POSTER_RENDER_AVAILABLE } from "@edgeever/shared/poster-render-events";
 import { Hono } from "hono";
 import { callMcpTool } from "./index.ts";
 import { createPosterDocument, serializePosterDocument, parsePosterDocument, addTableField, parseDiagramDocument, parseInfographicDocument, parseTableDocument, serializeTableDocument, createDefaultTableDocument } from "@edgeever/shared";
@@ -189,6 +191,130 @@ describe("MCP template and AI instruction management", () => {
     }
     await expect(call("get_memo", { memoId: memo.id, format: "json" })).rejects.toMatchObject({ code: "invalid_params" });
     await expect(call("list_memos", { includeContent: true, format: "json" })).rejects.toMatchObject({ code: "invalid_params" });
+  });
+
+  test("returns Markdown-only prose bodies from create_memo and update_memo by default with format=all opt-in", async () => {
+    const { sqlite, auth, context } = createFixture();
+    sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES ('nb_write', 'ws_mcp', 'Writing')").run();
+    const call = (tool, args) => callMcpTool(context, auth, tool, args);
+
+    const created = await call("create_memo", {
+      notebookId: "nb_write",
+      title: "Draft",
+      contentMarkdown: "Initial **prose** body.",
+    });
+    expect(created.memo).not.toHaveProperty("contentJson");
+    expect(created.memo).not.toHaveProperty("contentText");
+    expect(created.memo).toEqual((await call("get_memo", { memoId: created.memo.id })).memo);
+
+    const createdLegacy = await call("create_memo", {
+      notebookId: "nb_write",
+      title: "Legacy Draft",
+      contentMarkdown: "Legacy **prose** body.",
+      format: "all",
+    });
+    expect(createdLegacy.memo).toMatchObject({
+      contentJson: expect.any(Object),
+      contentText: "Legacy prose body.",
+      contentMarkdown: "Legacy **prose** body.",
+    });
+
+    const countBeforeInvalidCreate = sqlite.query("SELECT count(*) AS total FROM memos").get().total;
+    await expect(call("create_memo", {
+      notebookId: "nb_write",
+      title: "Bad Format",
+      contentMarkdown: "Should not persist.",
+      format: "json",
+    })).rejects.toMatchObject({ code: "invalid_params" });
+    expect(sqlite.query("SELECT count(*) AS total FROM memos").get().total).toBe(countBeforeInvalidCreate);
+
+    const updated = await call("update_memo", {
+      memoId: created.memo.id,
+      contentMarkdown: "Updated **prose** body.",
+    });
+    expect(updated.memo).not.toHaveProperty("contentJson");
+    expect(updated.memo).not.toHaveProperty("contentText");
+    expect(updated.memo).toEqual((await call("get_memo", { memoId: created.memo.id })).memo);
+
+    const updatedLegacy = await call("update_memo", {
+      memoId: created.memo.id,
+      contentMarkdown: "Updated legacy **prose** body.",
+      format: "all",
+    });
+    expect(updatedLegacy.memo).toMatchObject({
+      contentJson: expect.any(Object),
+      contentText: "Updated legacy prose body.",
+      contentMarkdown: "Updated legacy **prose** body.",
+    });
+
+    const revisionBeforeInvalidUpdate = updatedLegacy.memo.revision;
+    await expect(call("update_memo", {
+      memoId: created.memo.id,
+      title: "Should Not Update",
+      format: "json",
+    })).rejects.toMatchObject({ code: "invalid_params" });
+    expect((await call("get_memo", { memoId: created.memo.id })).memo).toMatchObject({
+      title: "Draft",
+      revision: revisionBeforeInvalidUpdate,
+    });
+
+    const { memo: poster } = await call("create_poster_memo", {
+      notebookId: "nb_write",
+      title: "Poster",
+      heading: "Heading",
+    });
+    const updatedPoster = await call("update_memo", { memoId: poster.id, title: "Poster Renamed" });
+    expect(updatedPoster.memo).toMatchObject({ title: "Poster Renamed", contentJson: expect.any(Object) });
+  });
+
+  test("Cloudflare recovers a wakeup interrupted after the job was committed", async () => {
+    const { sqlite, auth, context } = createFixture(["write:memos", "write:resources"]);
+    sqlite.query("INSERT INTO notebooks(id, workspace_id, name) VALUES ('nb_p', 'ws_mcp', 'Posters')").run();
+    const { memo } = await callMcpTool(context, auth, "create_poster_memo", { notebookId: "nb_p", title: "Poster", heading: "Title" });
+    const input = { workspace: auth.workspaceId, memoId: memo.id, revision: memo.revision };
+    const messages = [];
+    let failed = false;
+    let alarmArmed = false;
+    let savedWorkspace;
+    const state = {
+      blockConcurrencyWhile: async (callback) => callback(),
+      storage: {
+        transaction: async (callback) => callback({
+          getAlarm: async () => alarmArmed ? Date.now() : null,
+          put: async (_key, workspace) => { savedWorkspace = workspace; },
+          setAlarm: async () => {
+            expect(sqlite.query("SELECT id FROM poster_render_jobs").get()).toBeNull();
+            alarmArmed = true;
+          },
+        }),
+        get: async () => savedWorkspace,
+        deleteAlarm: async () => { alarmArmed = false; },
+      },
+      getWebSockets() {
+        if (!failed) {
+          failed = true;
+          throw new Error("Delivery interrupted");
+        }
+        return [{ readyState: WebSocket.OPEN, send: (message) => messages.push(message) }];
+      },
+    };
+    const events = new PosterRenderEvents(state, { DB: context.env.storage.db });
+    const report = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await events.fetch(new Request("https://poster-render.internal/queue", {
+        method: "POST", body: JSON.stringify(input),
+      }));
+      expect(response.status).toBe(200);
+      expect((await response.json()).status).toBe("pending");
+      expect(report).toHaveBeenCalled();
+    } finally {
+      report.mockRestore();
+    }
+    expect(alarmArmed).toBe(true);
+    expect(messages).toEqual([]);
+    await events.alarm();
+    expect(messages).toEqual([POSTER_RENDER_AVAILABLE]);
+    expect((await claimPosterRender(context.env.storage.db, auth.workspaceId)).memo_id).toBe(memo.id);
   });
 
   test("client render queue claims once, saves atomically, isolates workspaces and checks source revision", async () => {
@@ -553,6 +679,35 @@ describe("MCP template and AI instruction management", () => {
     })).rejects.toMatchObject({ code: "table_update_required" });
     const stored = sqlite.query("SELECT content_markdown FROM memo_contents WHERE memo_id = ?").get(created.memo.id);
     expect(parseTableDocument(stored.content_markdown)?.records).toHaveLength(1);
+  });
+
+  test("MCP table reads and field previews do not select the editor projection", async () => {
+    const { sqlite, auth, context } = createFixture();
+    sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES ('nb_source', 'ws_mcp', 'Tables')").run();
+    const call = (tool, args) => callMcpTool(context, auth, tool, args);
+    const { memo } = await call("create_memo", {
+      notebookId: "nb_source", title: "Table",
+      contentMarkdown: serializeTableDocument(createDefaultTableDocument()),
+    });
+    const adapter = context.env.storage.db;
+    const reads = [];
+    const prepare = adapter.prepare.bind(adapter);
+    adapter.prepare = (sql) => {
+      if (/^SELECT[\s\S]*FROM memos m[\s\S]*JOIN memo_contents/i.test(sql.trim())) reads.push(sql);
+      return prepare(sql);
+    };
+    const page = await call("get_table_records", { memoId: memo.id, limit: 1 });
+    expect(page.records.map((row) => row.id)).toEqual(["rec_sample"]);
+    const preview = await call("update_table_schema", {
+      memoId: memo.id, expectedRevision: page.revision, dryRun: true,
+      operations: [{ op: "update_field", fieldId: "fld_name", changes: { name: "Task" } }],
+    });
+    expect(preview.dryRun).toBe(true);
+    expect(reads).toHaveLength(2);
+    for (const query of reads) {
+      expect(query).not.toContain("content_json");
+      expect(query).not.toContain("content_text");
+    }
   });
 
   test("reads and mutates records in one structured table without replacing other records", async () => {

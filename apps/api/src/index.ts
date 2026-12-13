@@ -1,12 +1,20 @@
+import { backfillMemoTitleFeed } from "./memo-title-backfill";
+import { D1_MIGRATION_DAILY_ALLOWANCE, runOnlineTableMigration } from "./table-storage-migration";
+import { compactSharedMemo, readActiveTableStorage, readSharedMemoMarkdown } from "./table-memo-storage";
+import { SharedTableStore } from "./shared-table-store";
+import { dropSavedIndexesForMemos } from "./shared-table-index";
 import { servePublicDemoRequest } from "./public-demo-page";
 import { isEdgeEverAppPath } from "./app-paths";
-import { isDatabaseDailyQuotaError } from "./database-errors";
+import { isDatabaseDailyQuotaError, isTableMigrationPausedError } from "./database-errors";
 import {
   createExcerpt,
   docToText,
   markdownToDoc,
   normalizeTags,
+  parseTableDocument,
+  TABLE_VIEW_SCHEMA_VERSION,
 } from "@edgeever/shared";
+import { POSTER_RENDER_EVENTS_PATH } from "@edgeever/shared/poster-render-events";
 import { Hono } from "hono";
 import { registerImportContextGuard, registerImportRoutes } from "./import-routes";
 import { cors } from "hono/cors";
@@ -44,6 +52,8 @@ import {
   DEMO_SEED_REVISIONS,
 } from "./demo-seed-data";
 import { createCloudflareStorageAdapter } from "./cloudflare-storage-adapter";
+import { createCloudflarePosterRenderEvents } from "./cloudflare-poster-render-events";
+import { posterRenderEventsApp } from "./poster-render-events-route";
 import {
   restoreJsonMemos as restoreJsonMemosService,
   restoreJsonNotebooks as restoreJsonNotebooksService,
@@ -53,7 +63,6 @@ import { PUBLIC_PAGE_HEADERS } from "@edgeever/shared/public-page-headers";
 import { INSTANCE_BUILD_ID } from "./instance-build";
 import { resolveDeploymentVersionCreatedAt, resolveImageBuildMetadata, resolveInstanceDeploymentMetadata } from "./instance-deployment";
 import type {
-  DatabaseAdapter,
   PreparedStatementAdapter,
 } from "./storage-contract";
 import type { AppContext, AppEnv, AuthContext, Bindings, WorkerBindings } from "./api-context";
@@ -67,8 +76,10 @@ import {
   unauthorized,
 } from "./http-errors";
 import { audit } from "./audit";
-import { clampNumber, createId, isoNow } from "./entity-utils";
+import { clampNumber, isoNow } from "./entity-utils";
+import { acquireMaintenanceLease } from "./maintenance-lease";
 import {
+  backfillSearchDocumentsBatch,
   upsertMemoSearchDocumentStatement,
 } from "./memo-search-index";
 import {
@@ -89,6 +100,7 @@ import { registerPublicPublishImageRoutes, registerPublishImageRoutes } from "./
 import {
   abortResourceUpload,
   completeResourceUpload,
+  getResourceUploadStatus,
   initiateResourceRestoreUpload,
   initiateResourceUpload,
   uploadResourcePart,
@@ -96,8 +108,10 @@ import {
 import { registerPluginDistributionRoutes } from "./plugin-distribution-routes";
 import { registerPosterRenderRoutes } from "./poster-render-routes";
 import { registerSyncRoutes } from "./sync-routes";
+import { registerSharedTableRoutes } from "./shared-table-routes";
 import { registerMemoRoutes } from "./memo-routes";
 import { registerScheduledTaskRoutes } from "./scheduled-task-routes";
+import { registerConnectorRoutes } from "./connector-routes";
 import { registerWorkspaceExtensionRoutes } from "./workspace-extension-routes";
 import { registerBackupRoutes } from "./backup-routes";
 import { registerMcpRoutes } from "./mcp-routes";
@@ -128,6 +142,7 @@ import { registerNotebookShareRoutes, registerPublicNotebookShareRoutes } from "
 import { isNotebookSitePagePath, renderNotebookSitePage } from "./notebook-site-page";
 import { isPublicMemoSharePagePath, renderPublicMemoSharePage } from "./share-page";
 import { registerMemoShareRoutes, registerPublicShareRoutes } from "./share-routes";
+import { registerInternalShareRoutes } from "./internal-share-routes";
 import { registerPublicTableFormRoutes, registerTableFormRoutes } from "./table-form-routes";
 import { registerPublicPendingResourceRoutes } from "./pending-resource-routes";
 import {
@@ -149,7 +164,6 @@ import {
 // Compatibility aliases keep the existing SQL-heavy implementation small
 // while routing its dependency through the platform-neutral contract above.
 // New code should use DatabaseAdapter directly.
-type D1Database = DatabaseAdapter;
 type D1PreparedStatement = PreparedStatementAdapter;
 
 const DEMO_RESET_LEASE_MS = 5 * 60 * 1000;
@@ -165,24 +179,61 @@ const API_CORS_ORIGINS = [
   "edgeever-app://app",
 ];
 
+const applyApiCors = (allowHeaders: string[], allowMethods: string[], exposeHeaders: string[] = []) => {
+  const preflight = cors({
+    origin: API_CORS_ORIGINS,
+    allowHeaders,
+    allowMethods,
+    ...(exposeHeaders.length > 0 ? { exposeHeaders } : {}),
+    credentials: true,
+  });
+  return async (c: AppContext, next: () => Promise<void>) => {
+    if (c.req.method === "OPTIONS") {
+      return preflight(c, next);
+    }
+    // Apply CORS headers after next() directly on c.res.headers so Hono does not
+    // clone Blob/Bun.file responses via `new Response(res.body, res)`, which in
+    // Bun converts range slices into chunked streams and drops Content-Length.
+    await next();
+    const requestOrigin = c.req.header("origin") || "";
+    const applyHeaders = (headers: Headers) => {
+      if (API_CORS_ORIGINS.includes(requestOrigin)) {
+        headers.set("Access-Control-Allow-Origin", requestOrigin);
+        if (exposeHeaders.length > 0) {
+          headers.set("Access-Control-Expose-Headers", exposeHeaders.join(", "));
+        }
+      }
+      headers.set("Access-Control-Allow-Credentials", "true");
+      const existingVary = headers.get("Vary");
+      const varyTokens = existingVary ? existingVary.split(",").map((part) => part.trim().toLowerCase()) : [];
+      if (!varyTokens.includes("origin")) {
+        headers.append("Vary", "Origin");
+      }
+    };
+    try {
+      applyHeaders(c.res.headers);
+    } catch {
+      c.res = new Response(c.res.body, c.res);
+      applyHeaders(c.res.headers);
+    }
+  };
+};
+
 app.use(
   "/api/*",
-  cors({
-    origin: API_CORS_ORIGINS,
-    allowHeaders: ["Content-Type", "Authorization", "x-edgeever-import-context"],
-    allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    credentials: true,
-  })
+  applyApiCors(
+    ["Content-Type", "Authorization", "x-edgeever-import-context"],
+    ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    ["X-EdgeEver-Community-Registry-Signature"],
+  ),
 );
 
 app.use(
   "/mcp",
-  cors({
-    origin: API_CORS_ORIGINS,
-    allowHeaders: ["Content-Type", "Authorization"],
-    allowMethods: ["GET", "POST", "OPTIONS"],
-    credentials: true,
-  })
+  applyApiCors(
+    ["Content-Type", "Authorization"],
+    ["GET", "POST", "OPTIONS"],
+  ),
 );
 
 // Every anonymous share/form response, including errors, stays out of search
@@ -243,6 +294,7 @@ app.get("/api/health", async (c) => {
   return c.json({
     ok: true,
     name: "edgeever",
+    tableSchemaVersion: TABLE_VIEW_SCHEMA_VERSION,
     runtime,
     ...(runtime === "self-hosted-bun"
       ? {
@@ -266,11 +318,11 @@ app.get("/api/health", async (c) => {
 // Reachability probe only. Not an API catalog. Agents should use MCP.
 app.get("/api/openapi.json", (c) => c.json(apiProbe));
 
-registerPublicShareRoutes(app);
-registerPublicNotebookShareRoutes(app);
-registerPublicTableFormRoutes(app);
+registerPublicShareRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
+registerPublicNotebookShareRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
+registerPublicTableFormRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
 registerPublicPendingResourceRoutes(app);
-registerPublicPublishImageRoutes(app);
+registerPublicPublishImageRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
 
 registerAuthRoutes(app, {
   authenticateRequest: (...args) => authenticateRequest(...args),
@@ -366,15 +418,18 @@ registerSyncRoutes(app, {
   clampNumber: (...args) => clampNumber(...args),
   mapMemoDetail: (...args) => mapMemoDetail(...args),
 });
+registerSharedTableRoutes(app);
 registerImportRoutes(app);
 registerTagRoutes(app);
 registerPosterRenderRoutes(app);
 registerPluginDistributionRoutes(app);
 registerScheduledTaskRoutes(app);
+registerConnectorRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
 registerWorkspaceExtensionRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
-registerMemoShareRoutes(app);
-registerNotebookShareRoutes(app);
-registerTableFormRoutes(app);
+registerMemoShareRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
+registerInternalShareRoutes(app);
+registerNotebookShareRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
+registerTableFormRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
 registerTemplateRoutes(app, {
   createMemoRecord: (...args) => createMemoRecord(...args),
   getMemoDetail: (...args) => getMemoDetail(...args),
@@ -395,7 +450,7 @@ registerMemoRoutes(app, {
   mergeMemos: (...args) => mergeMemosRecord(...args),
   moveMemos: (...args) => moveMemosRecord(...args),
   restoreMemo: (...args) => restoreMemoRecord(...args),
-  restoreMemoRevision: (...args) => restoreMemoRevisionService(...args, { getMemoDetail, getMemoDetailRow }),
+  restoreMemoRevision: (...args) => restoreMemoRevisionService(...args, { getMemoDetail, getMemoDetailRow, updateMemoRecord }),
   updateMemo: (...args) => updateMemoRecord(...args),
 });
 
@@ -415,7 +470,7 @@ registerMcpRoutes(app, {
 });
 
 
-registerPublishImageRoutes(app);
+registerPublishImageRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
 registerResourceRoutes(app, {
   clampNumber: (...args) => clampNumber(...args),
   createAttachmentResource: (...args) => createAttachmentResource(...args),
@@ -423,6 +478,7 @@ registerResourceRoutes(app, {
   getMemoDetail: (...args) => getMemoDetail(...args),
   getResourceRow: (...args) => getResourceRow(...args),
   initiateResourceUpload: (...args) => initiateResourceUpload(...args),
+  getResourceUploadStatus: (...args) => getResourceUploadStatus(...args),
   uploadResourcePart: (...args) => uploadResourcePart(...args),
   completeResourceUpload: (...args) => completeResourceUpload(...args),
   abortResourceUpload: (...args) => abortResourceUpload(...args),
@@ -430,16 +486,34 @@ registerResourceRoutes(app, {
 });
 
 app.post("/api/v1/demo/reset", async (c) => {
-  if (!isDemoMode(c.env) && !isLocalDemoSeedEnabled(c.env)) {
-    return c.json(
-      {
-        error: {
-          code: "demo_mode_disabled",
-          message: "Demo reset is only available when demo mode or local demo seed is enabled",
+  const demoResetEnabled = isDemoMode(c.env) || isLocalDemoSeedEnabled(c.env);
+  if (!demoResetEnabled) {
+    if (!isLocalDevDemoResetAllowed(c.env, c.req.url, c.get("auth")?.role)) {
+      return c.json(
+        {
+          error: {
+            code: "demo_mode_disabled",
+            message: "Demo reset is only available when demo mode or local demo seed is enabled",
+          },
         },
-      },
-      400
-    );
+        400
+      );
+    }
+
+    const external = await c.env.storage.db.prepare(
+      "SELECT id FROM object_storage_configs WHERE provider <> 'builtin' LIMIT 1",
+    ).first();
+    if (external) {
+      return c.json(
+        {
+          error: {
+            code: "external_object_storage_configured",
+            message: "Local Demo reset requires built-in local object storage; external storage is configured.",
+          },
+        },
+        409,
+      );
+    }
   }
 
   const reset = await resetDemoData(c.env, Date.now());
@@ -472,11 +546,12 @@ export const fetchEdgeEverApp = async (
   runtimeEnv: Bindings,
   ctx: ExecutionContext,
 ) => {
-    if (isLocalDemoSeedEnabled(runtimeEnv)) {
-      await ensureLocalDemoSeed(runtimeEnv);
-    }
+  if (isLocalDemoSeedEnabled(runtimeEnv)) {
+    await ensureLocalDemoSeed(runtimeEnv);
+  }
 
-    return app.fetch(request, runtimeEnv, ctx);
+  const handler = new URL(request.url).pathname === POSTER_RENDER_EVENTS_PATH ? posterRenderEventsApp : app;
+  return handler.fetch(request, runtimeEnv, ctx);
 };
 
 const worker = {
@@ -485,13 +560,19 @@ const worker = {
       const { pathname } = new URL(request.url);
       const loadAppShell = () => env.ASSETS.fetch(new Request(new URL("/", request.url), { method: "GET" }));
       if (isNotebookSitePagePath(pathname)) {
-        return (await renderNotebookSitePage(request, createCloudflareStorageAdapter(env).db, loadAppShell))!;
+        return (await renderNotebookSitePage(request, createCloudflareStorageAdapter(env).db, loadAppShell, { demoMode: isDemoModeEnabled(env.EDGE_EVER_DEMO_MODE) }))!;
       }
       // `/share/*` runs the worker first. Unknown share paths still fall through
       // to the asset shell so a typo does not become a JSON 404.
       if (pathname.startsWith("/share/")) {
         if (isPublicMemoSharePagePath(pathname)) {
-          const page = await renderPublicMemoSharePage(request, createCloudflareStorageAdapter(env).db, loadAppShell);
+          const page = await renderPublicMemoSharePage(
+            request,
+            createCloudflareStorageAdapter(env).db,
+            loadAppShell,
+            readSharedMemoMarkdown,
+            { demoMode: isDemoModeEnabled(env.EDGE_EVER_DEMO_MODE) },
+          );
           if (page) return page;
         }
         return env.ASSETS.fetch(request);
@@ -501,6 +582,7 @@ const worker = {
       }
       return fetchEdgeEverApp(request, {
         ...env,
+        ...(env.POSTER_RENDER_EVENTS && createCloudflarePosterRenderEvents(env.POSTER_RENDER_EVENTS)),
         storage: createCloudflareStorageAdapter(env),
         deploymentVersionCreatedAt: env.CF_VERSION_METADATA?.timestamp,
         // workerd's default Internet egress checks resolved addresses against its public-only network policy.
@@ -514,7 +596,14 @@ const worker = {
       storage: createCloudflareStorageAdapter(env),
     } as Bindings;
 
-    if (!isDemoMode(runtimeEnv)) {
+    if (controller.cron === "*/5 * * * *") {
+      ctx.waitUntil(runOnlineTableMigration(runtimeEnv.storage.db, 4, D1_MIGRATION_DAILY_ALLOWANCE));
+      ctx.waitUntil(backfillMemoTitleFeed(runtimeEnv.storage.db));
+      ctx.waitUntil(backfillSearchDocumentsBatch(runtimeEnv.storage.db).catch((error) => {
+        console.warn("[search] scheduled segmentation backfill failed", error);
+      }));
+    }
+    if (!isDemoMode(runtimeEnv) || controller.cron !== (env.EDGE_EVER_DEMO_RESET_CRON || "0 19 * * *")) {
       return;
     }
 
@@ -542,6 +631,10 @@ app.onError((error, c) => {
   const requestError = httpExceptionError(c, error);
   if (requestError) return requestError;
 
+  if (isTableMigrationPausedError(error)) {
+    return apiError(c, "table_migration_in_progress", "Table writes are paused for storage maintenance.", 409);
+  }
+
   if (isDatabaseDailyQuotaError(error)) {
     console.error("EdgeEver database daily quota exhausted", error);
     return apiError(c, "database_daily_quota_exceeded",
@@ -558,6 +651,7 @@ app.onError((error, c) => {
 });
 
 export default worker;
+export { PosterRenderEvents } from "./cloudflare-poster-render-events";
 
 export const callMcpTool = (
   context: AppContext,
@@ -569,6 +663,14 @@ export const callMcpTool = (
 const isDemoMode = (env: Bindings) => isDemoModeEnabled(env.EDGE_EVER_DEMO_MODE);
 const isLocalDemoSeedEnabled = (env: Bindings) =>
   env.EDGE_EVER_LOCAL_DEMO_SEED?.trim().toLowerCase() === "true";
+const LOCAL_DEV_CREDENTIALS_ENCRYPTION_KEY = "edgeever-local-development-credentials-key-v1";
+const isLoopbackHostname = (hostname: string) =>
+  hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]" || hostname === "::1";
+const isLocalDevDemoResetAllowed = (env: Bindings, requestUrl: string, role: string | undefined) =>
+  (env.EDGE_EVER_LOCAL_DEMO_SEED?.trim().toLowerCase() === "false"
+    || env.EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY?.trim() === LOCAL_DEV_CREDENTIALS_ENCRYPTION_KEY)
+  && role === "owner"
+  && isLoopbackHostname(new URL(requestUrl).hostname);
 
 const rotateWorkspaceSyncIdentity = (db: Bindings["storage"]["db"], at: string) =>
   db.prepare(`UPDATE workspaces SET created_at = ?`).bind(at).run();
@@ -579,6 +681,7 @@ const ensureLocalDemoSeed = (env: Bindings) => {
   localDemoSeedPromise ??= (async () => {
     const memoPlaceholders = DEMO_SEED_MEMO_IDS.map(() => "?").join(", ");
     await env.storage.db.batch([
+      ...await dropSavedIndexesForMemos(env.storage.db, `m.id NOT IN (${memoPlaceholders})`, DEMO_SEED_MEMO_IDS),
       env.storage.db.prepare(`DELETE FROM mobile_sync_changes`),
       env.storage.db.prepare(`DELETE FROM memo_search_documents`),
       env.storage.db.prepare(`DELETE FROM resources`),
@@ -610,6 +713,8 @@ const ensureDemoSeed = async (
 ) => {
   const db = env.storage.db;
   const now = isoNow();
+  const active = await readActiveTableStorage(db, DEFAULT_WORKSPACE_ID, "");
+  const tableStore = new SharedTableStore(db);
   const statements: D1PreparedStatement[] = [];
   const bucketName = env.EDGE_EVER_R2_BUCKET_NAME?.trim() || DEFAULT_R2_BUCKET_NAME;
   const overwriteExisting = options.overwriteExisting === true;
@@ -629,7 +734,7 @@ const ensureDemoSeed = async (
         await db
           .prepare(
             `SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
-                    m.is_archived, m.is_deleted, c.content_hash, c.revision,
+                    m.is_archived, m.is_deleted, c.content_hash, c.revision, c.shared_table_revision,
                     s.title AS search_title, s.content_text AS search_content_text, s.tags AS search_tags
              FROM memos m
              LEFT JOIN memo_contents c ON c.memo_id = m.id
@@ -648,6 +753,7 @@ const ensureDemoSeed = async (
             is_deleted: number;
             content_hash: string | null;
             revision: number | null;
+            shared_table_revision: number | null;
             search_title: string | null;
             search_content_text: string | null;
             search_tags: string | null;
@@ -708,6 +814,9 @@ const ensureDemoSeed = async (
     }
     const contentText = docToText(contentJson);
     const contentHash = await sha256(memo.markdown + JSON.stringify(contentJson));
+    const table = active ? parseTableDocument(memo.markdown) : null;
+    const compact = table ? compactSharedMemo(table) : null;
+    const searchContent = compact?.content_text ?? contentText;
     const excerpt = createExcerpt(contentText);
     const tagsJson = JSON.stringify(normalizeTags(memo.tags));
     const searchTags = memo.tags.join(" ");
@@ -723,10 +832,14 @@ const ensureDemoSeed = async (
       && existing.is_deleted === 0
       && existing.content_hash === contentHash
       && existing.revision === revision
+      && (existing.shared_table_revision != null) === Boolean(compact)
       && existing.search_title === memo.title
-      && existing.search_content_text === contentText
+      && existing.search_content_text === searchContent
       && existing.search_tags === searchTags;
     if (!overwriteExisting && seedIsCurrent) continue;
+    const shared = active && table
+      ? await tableStore.planMemoSnapshotRestore(DEFAULT_WORKSPACE_ID, memo.id, active.run_id, [table])
+      : null;
 
     statements.push(
       db
@@ -760,27 +873,30 @@ const ensureDemoSeed = async (
       db
         .prepare(
           `INSERT INTO memo_contents (
-            memo_id, content_json, content_markdown, content_text, content_hash, revision, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            memo_id, content_json, content_markdown, content_text, content_hash, revision, created_at, updated_at, shared_table_revision
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(memo_id) DO UPDATE SET
             content_json = excluded.content_json,
             content_markdown = excluded.content_markdown,
             content_text = excluded.content_text,
             content_hash = excluded.content_hash,
             revision = excluded.revision,
+            shared_table_revision = excluded.shared_table_revision,
             updated_at = excluded.updated_at`
         )
         .bind(
           memo.id,
-          JSON.stringify(contentJson),
-          memo.markdown,
-          contentText,
+          compact?.content_json ?? JSON.stringify(contentJson),
+          compact?.content_markdown ?? memo.markdown,
+          searchContent,
           contentHash,
           revision,
           now,
           now,
+          shared?.revisions[0] ?? null,
         ),
-      upsertMemoSearchDocumentStatement(db, memo.id, memo.title, contentText, searchTags)
+      upsertMemoSearchDocumentStatement(db, memo.id, memo.title, searchContent, searchTags),
+      ...(shared?.statements ?? []),
     );
   }
 
@@ -927,27 +1043,7 @@ const ensureDemoSeed = async (
   }
 };
 
-export const acquireMaintenanceLease = async (
-  db: D1Database,
-  name: string,
-  leaseMs: number,
-) => {
-  const ownerId = createId("lease");
-  const acquiredAt = isoNow();
-  const expiresAt = new Date(Date.now() + leaseMs).toISOString();
-  const acquired = await db.prepare(
-    `INSERT INTO maintenance_leases (name, owner_id, acquired_at, expires_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(name) DO UPDATE SET
-       owner_id = excluded.owner_id,
-       acquired_at = excluded.acquired_at,
-       expires_at = excluded.expires_at
-     WHERE maintenance_leases.expires_at <= excluded.acquired_at
-     RETURNING owner_id`,
-  ).bind(name, ownerId, acquiredAt, expiresAt).first<{ owner_id: string }>();
-
-  return acquired?.owner_id === ownerId ? ownerId : null;
-};
+export { acquireMaintenanceLease };
 
 const resetDemoData = async (
   env: Bindings,
@@ -972,8 +1068,17 @@ const resetDemoData = async (
       `SELECT object_key, storage_config_id FROM pending_resources WHERE storage_config_id IS NOT NULL`,
     ).all<{ object_key: string; storage_config_id: string }>();
     await deleteStoredObjects(env, pendingRows.results);
+    const publishImageRows = await db.prepare(
+      `SELECT object_key, storage_config_id FROM publish_images`,
+    ).all<{ object_key: string; storage_config_id: string }>();
+    await deleteStoredObjects(env, publishImageRows.results);
 
     const resetStatements: D1PreparedStatement[] = [
+      ...await dropSavedIndexesForMemos(db, "1"),
+      db.prepare(`DELETE FROM publish_images`),
+      db.prepare(`DELETE FROM table_forms`),
+      db.prepare(`DELETE FROM memo_shares`),
+      db.prepare(`DELETE FROM notebook_shares`),
       db.prepare(`DELETE FROM pending_resources`),
       db.prepare(`DELETE FROM mobile_sync_changes`),
       db.prepare(`DELETE FROM memo_search_documents`),
@@ -985,6 +1090,18 @@ const resetDemoData = async (
       db.prepare(`DELETE FROM notebooks`),
       db.prepare(`DELETE FROM api_tokens`),
       db.prepare(`DELETE FROM audit_events`),
+      db.prepare(
+        `UPDATE users
+         SET note_body_font = NULL,
+             note_prose_font_size = NULL,
+             note_prose_line_height = NULL,
+             note_prose_palette = NULL,
+             note_prose_custom_css = NULL,
+             note_prose_custom_colors = NULL,
+             note_prose_code_collapse_style = NULL,
+             note_prose_code_collapse_min_lines = NULL,
+             updated_at = ?`
+      ).bind(now),
     ];
 
     if (options.resetCredentials && demoPasswordHash) {

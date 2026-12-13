@@ -6,6 +6,8 @@ const source = readFileSync(new URL("./NotebookPane.tsx", import.meta.url), "utf
 test("keeps proactive AI out of primary navigation", () => {
   const primaryNav = source.split('aria-label={t("notebookPane.entries")}>')[1]?.split("</nav>")[0];
   expect(primaryNav).toContain('label={t("notebookPane.allMemos")}');
+  expect(primaryNav).toContain('__EDGEEVER_DEVELOPMENT_PROFILE__ === "local"');
+  expect(primaryNav).toContain('t("demo.resetButton")');
   expect(primaryNav).not.toContain('label={t("companion.navTitle")}');
   expect(primaryNav).not.toContain("onClick={onOpenCompanion}");
 });
@@ -13,10 +15,10 @@ test("keeps proactive AI out of primary navigation", () => {
 test("keeps the desktop create-note control compact with one neutral outline", () => {
   const css = readFileSync(new URL("../styles/globals.css", import.meta.url), "utf8");
 
-  expect(source).toContain('rounded-2xl border border-slate-200/90');
-  expect(source).toContain('className="group flex h-12 max-w-[calc(100%-2.25rem)]');
-  expect(source).toContain('className="group relative flex h-12 min-w-9 flex-1');
-  expect(source).toContain('before:inset-y-2.5');
+  expect(source).toContain('rounded-xl border border-slate-200/90');
+  expect(source).toContain('className="group flex h-10 max-w-[calc(100%-2.25rem)]');
+  expect(source).toContain('className="group relative flex h-10 min-w-9 flex-1');
+  expect(source).toContain('before:inset-y-2');
   expect(source).toContain('data-[state=open]:bg-workspace-selection data-[state=open]:text-slate-950');
   expect(source).toContain('t("diagram.moreTypes")');
   expect(source).toContain('group-data-[state=open]:rotate-180');
@@ -27,36 +29,42 @@ test("keeps the desktop create-note control compact with one neutral outline", (
   expect(source).not.toContain('title={t("notebookPane.newMemo")}');
 });
 
-test("keeps the desktop sync status bar and sidebar chrome compact without shrinking primary controls", () => {
+test("keeps the desktop sync status bar and sidebar chrome compact and folds template creation into the more-types menu", () => {
   const syncBar = source.split("const SyncStatusBar")[1]?.split("export const NotebookPane")[0];
 
-  expect(syncBar).toContain("flex h-8 items-center gap-2 rounded-md border px-3");
+  expect(syncBar).toContain("h-6 border-transparent bg-transparent px-1.5 text-slate-500");
+  expect(syncBar).toContain("flex items-center gap-1.5 rounded-md border transition-all duration-200");
   expect(syncBar).not.toContain("min-h-10");
   expect(syncBar).not.toContain("py-2");
   expect(syncBar).not.toContain("mb-3");
-  expect(source).toContain('className="px-3 pt-1.5"');
-  expect(source).toContain('className="hidden shrink-0 px-3 pb-2 pt-2 lg:block"');
-  expect(source).toContain('className="group flex h-12 max-w-[calc(100%-2.25rem)]');
-  expect(source).toContain("mb-1 hidden h-8 w-full items-center justify-start gap-2");
+  expect(source).toContain('className="px-3 pt-1"');
+  expect(source).toContain('className="hidden shrink-0 px-3 pb-1.5 pt-1 lg:block"');
+  expect(source).toContain('className="group flex h-10 max-w-[calc(100%-2.25rem)]');
   expect(source).toContain('className="mb-1 space-y-1"');
+  expect(source).not.toContain("mb-1 hidden h-8 w-full items-center justify-start gap-2");
   expect(source).not.toContain("mb-3 hidden h-8 w-full");
   expect(source).not.toContain('className="mb-3 space-y-1"');
   expect(source).not.toContain("mb-2 hidden h-8 w-full");
   expect(source).not.toContain('className="mb-2 space-y-1"');
 });
 
-test("lists diagram note types in the create menu without beta badges", () => {
+test("lists diagram, whiteboard, template, and import entries in the create menu without beta badges", () => {
   const createTypeMenu = source.split("const CreateMemoTypeItems")[1]?.split("const getSyncStatusLabel")[0];
   const diagramSection = createTypeMenu?.split('onCreateMemo("infographic")')[0];
+  const workspace = readFileSync(new URL("./WorkspaceApp.tsx", import.meta.url), "utf8");
 
   expect(createTypeMenu).toContain('onCreateMemo()');
   expect(createTypeMenu).toContain('onCreateMemo("mind-map")');
   expect(createTypeMenu).toContain('onCreateMemo("flowchart")');
   expect(createTypeMenu).toContain('onCreateMemo("architecture")');
+  expect(createTypeMenu).toContain('onCreateMemo("whiteboard")');
   expect(createTypeMenu).toContain('onCreateMemo("table")');
+  expect(createTypeMenu).toContain('t("templates.useTemplate")');
+  expect(createTypeMenu).toContain('t("noteImport.importNotes")');
+  expect(createTypeMenu).toContain("onSelect={onOpenImport}");
+  expect(workspace).toContain("onOpenImport={() => noteImport.open(");
   expect(diagramSection).not.toContain("DiagramBetaBadge");
-  expect(diagramSection).not.toContain("Beta");
-  expect(createTypeMenu).toContain("Beta");
+  expect(createTypeMenu).not.toContain("Beta");
 });
 
 describe("NotebookPane sidebar collapse", () => {
@@ -192,5 +200,15 @@ describe("NotebookTreeItem inbox delete affordance", () => {
     for (const catalog of catalogs) {
       expect(catalog).toContain("inboxDeleteHint:");
     }
+  });
+});
+
+describe("SidebarTrashShortcut", () => {
+  test("keeps the empty-trash action available while already in trash view", () => {
+    const trashShortcut = source.split("const SidebarTrashShortcut")[1]?.split("const SidebarSectionLabel")[0];
+
+    expect(trashShortcut).toBeDefined();
+    expect(trashShortcut).toContain('t("notebookPane.emptyTrash")');
+    expect(trashShortcut).not.toContain("{!active && (");
   });
 });

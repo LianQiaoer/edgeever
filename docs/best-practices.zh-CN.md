@@ -59,6 +59,8 @@ EdgeEver 采用「目录树 · 笔记列表 · 编辑区」三栏布局：
 
 在微信中多选对话点击「合并转发」，在「转发到其他应用」中选择 **EdgeEver**，自动转换为结构化笔记。
 
+在 Mac 上，尚未选择是否启用共享扩展时，桌面客户端会在前台显示一次设置提示。点「打开系统设置」，在「共享」中开启 EdgeEver，之后即可从微信直接转发。如果关掉了提示，可以在「设置 → 备份与导入 → 从微信导入」再次打开指引。
+
 - **格式解析**：解析发言人、时间轴、微信表情与超链接。
 - **资源转存**：图片内嵌展示，文档与音视频转为附件并支持全文检索。
 
@@ -353,4 +355,4 @@ EdgeEver 内置插件扩展管理，支持通过插件市场或 GitHub 仓库一
 
 | 2. 选择来源平台与导入文件 |
 | :---: |
-| ![EdgeEver 从其他应用导入对话框支持 Notion、思源笔记、flomo、印象笔记、Obsidian 与 Joplin](assets/best-practices/original-image/import-from-other-note/import-dialog-v2.png) |
+| ![EdgeEver 导入笔记对话框支持电子表格、Markdown、Notion、思源笔记、flomo、印象笔记、Obsidian 与 Joplin](assets/best-practices/original-image/import-from-other-note/import-dialog-v3.png) |

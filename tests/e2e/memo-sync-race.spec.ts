@@ -1,6 +1,10 @@
-import { expect, test, type Page, type Route } from "@playwright/test";
+import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 import { createDefaultDiagramDocument, diagramFallbackMarkdown, parseDiagramDocument, serializeDiagramDocument } from "../../packages/shared/src/diagram";
 import { markdownToDoc } from "../../packages/shared/src/content";
+import { serveBuiltWeb } from "./fixtures/built-web";
+
+test.use({ serviceWorkers: "block" });
+test.beforeEach(async ({ page }) => serveBuiltWeb(page));
 
 type StoredQueueItem = {
   kind?: string;
@@ -47,6 +51,19 @@ const waitForPendingQueuedContent = (page: Page, memoId: string, marker: string)
 const waitForSyncCompleted = (page: Page) => page.evaluate(() => new Promise<void>((resolve) => {
   window.addEventListener("edgeever:sync-completed", () => resolve(), { once: true });
 }));
+
+const focusParagraphEnd = async (paragraph: Locator) => {
+  await paragraph.click();
+  // End moves to the end of a visual line, which can wrap on CI.
+  await paragraph.evaluate((element) => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    range.collapse(false);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+};
 
 const readEditorSelection = (page: Page) => page.evaluate(() => {
   const selection = window.getSelection();
@@ -111,16 +128,14 @@ test("keeps the caret and rebases edits made while autosave sync is in flight", 
     const editor = page.locator(".ProseMirror[contenteditable='true']");
     const firstParagraph = editor.locator("p").first();
     await expect(firstParagraph).toContainText(`First paragraph ${marker}`);
-    await firstParagraph.click();
-    await page.keyboard.press("End");
+    await focusParagraphEnd(firstParagraph);
     await page.keyboard.insertText(" first-save");
     await waitForQueuedContent(page, memoId, "first-save");
 
     await page.evaluate(() => window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed")));
     await firstUpdateStarted;
 
-    await firstParagraph.click();
-    await page.keyboard.press("End");
+    await focusParagraphEnd(firstParagraph);
     await page.keyboard.insertText(" typed-during-sync");
     await waitForPendingQueuedContent(page, memoId, "typed-during-sync");
 
@@ -162,6 +177,7 @@ test("keeps the caret and rebases edits made while autosave sync is in flight", 
       return JSON.stringify(body.memo.contentJson);
     }).toContain("typed-during-sync after-ack");
   } finally {
+    releaseFirstUpdate();
     await page.unroute(`**/api/v1/memos/${memoId}`);
     await page.request.delete(`/api/v1/memos/${memoId}`);
     await page.request.delete(`/api/v1/memos/${memoId}?permanent=1`);
@@ -356,6 +372,66 @@ test("preserves a mind-map draft when an earlier autosave is acknowledged", asyn
     await page.unroute(`**/api/v1/memos/${memoId}`);
     await page.request.delete(`/api/v1/memos/${memoId}`);
     await page.request.delete(`/api/v1/memos/${memoId}?permanent=1`);
+  }
+});
+
+test("a queued mind-map successor survives the older save receipt and refresh", async ({ page }) => {
+  const marker = `diagram-queued-${Date.now()}`;
+  const { notebooks } = await (await page.request.get("/api/v1/notebooks")).json();
+  const document = createDefaultDiagramDocument("mind-map");
+  const created = await page.request.post("/api/v1/memos", { data: {
+    notebookId: notebooks[0].id,
+    title: marker,
+    contentJson: markdownToDoc(diagramFallbackMarkdown(document)),
+    contentMarkdown: serializeDiagramDocument(document),
+  } });
+  expect(created.status()).toBe(201);
+  const { memo } = await created.json();
+  let markStored!: (receipt: unknown) => void;
+  let release!: () => void;
+  const firstStored = new Promise<unknown>((resolve) => { markStored = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let firstUpdate = true;
+  await page.route(`**/api/v1/memos/${memo.id}`, async (route) => {
+    if (route.request().method() !== "PATCH" || !firstUpdate) return route.continue();
+    firstUpdate = false;
+    const response = await route.fetch();
+    expect(response.ok(), await response.text()).toBe(true);
+    markStored((await response.json()).memo);
+    await gate;
+    await route.fulfill({ response });
+  });
+  try {
+    await page.goto("/");
+    await page.getByRole("button", { name: "全部笔记", exact: true }).click();
+    await page.getByPlaceholder("搜索笔记").fill(marker);
+    await page.locator(`[data-memo-id="${memo.id}"]`).locator("button").first().click();
+    await page.getByRole("button", { name: "清空搜索", exact: true }).click();
+    const title = page.getByRole("textbox", { name: "图表标题", exact: true });
+    await title.fill(`${marker}-first`);
+    await waitForQueuedContent(page, memo.id, `${marker}-first`);
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed")));
+    const receipt = await firstStored;
+    await title.fill(`${marker}-second`);
+    await waitForQueuedContent(page, memo.id, `${marker}-second`);
+
+    await page.evaluate((detail) => {
+      window.dispatchEvent(new CustomEvent("edgeever:memo-sync-acknowledged", { detail }));
+      window.dispatchEvent(new CustomEvent("edgeever:memo-detail-refreshed", { detail }));
+    }, receipt);
+    await expect(title).toHaveValue(`${marker}-second`);
+    const completed = waitForSyncCompleted(page);
+    release();
+    await completed;
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed")));
+    await expect.poll(async () => (await (await page.request.get(`/api/v1/memos/${memo.id}`)).json()).memo.title)
+      .toBe(`${marker}-second`);
+    await expect(title).toHaveValue(`${marker}-second`);
+  } finally {
+    release();
+    await page.unroute(`**/api/v1/memos/${memo.id}`);
+    await page.request.delete(`/api/v1/memos/${memo.id}`);
+    await page.request.delete(`/api/v1/memos/${memo.id}?permanent=1`);
   }
 });
 

@@ -47,6 +47,7 @@ import {
 import {
   DEFAULT_SHORTCUT_SETTINGS,
   DESKTOP_FOCUS_MODE_STORAGE_KEY,
+  DESKTOP_FOCUS_WIDTH_STORAGE_KEY,
   DESKTOP_READING_PROTECTION_STORAGE_KEY,
   NOTEBOOK_SIDEBAR_COLLAPSED_STORAGE_KEY,
   NOTEBOOK_SIDEBAR_WIDTH_STORAGE_KEY,
@@ -87,6 +88,7 @@ import {
   readNotebookSectionCollapsedPreference,
   readNotebookTreeCollapsedIdsPreference,
   readDesktopFocusModePreference,
+  readDesktopFocusWidthPreference,
   readDesktopReadingProtectionPreference,
   readNotebookSidebarCollapsedPreference,
   readNotebookSidebarWidthPreference,
@@ -101,6 +103,7 @@ import {
   writeNotebookSectionCollapsedPreference,
   writeNotebookTreeCollapsedIdsPreference,
   writeDesktopFocusModePreference,
+  writeDesktopFocusWidthPreference,
   writeDesktopReadingProtectionPreference,
   writeNotebookSidebarCollapsedPreference,
   writeNotebookSidebarWidthPreference,
@@ -190,6 +193,43 @@ describe("desktop focus mode preference", () => {
 
     expect(readDesktopFocusModePreference()).toBe(false);
     expect(() => writeDesktopFocusModePreference(true)).not.toThrow();
+  });
+});
+
+describe("desktop focus width preference", () => {
+  test("defaults to standard and normalizes valid or invalid stored values", () => {
+    const values = installLocalStorage();
+    expect(readDesktopFocusWidthPreference()).toBe("standard");
+
+    values.set(DESKTOP_FOCUS_WIDTH_STORAGE_KEY, "wide");
+    expect(readDesktopFocusWidthPreference()).toBe("wide");
+
+    values.set(DESKTOP_FOCUS_WIDTH_STORAGE_KEY, "full");
+    expect(readDesktopFocusWidthPreference()).toBe("full");
+
+    values.set(DESKTOP_FOCUS_WIDTH_STORAGE_KEY, "unknown");
+    expect(readDesktopFocusWidthPreference()).toBe("standard");
+  });
+
+  test("persists selected presets and falls back when storage throws", () => {
+    const values = installLocalStorage();
+    writeDesktopFocusWidthPreference("wide");
+    expect(values.get(DESKTOP_FOCUS_WIDTH_STORAGE_KEY)).toBe("wide");
+    writeDesktopFocusWidthPreference("full");
+    expect(values.get(DESKTOP_FOCUS_WIDTH_STORAGE_KEY)).toBe("full");
+
+    globalThis.window = {
+      localStorage: {
+        getItem: () => {
+          throw new Error("blocked");
+        },
+        setItem: () => {
+          throw new Error("blocked");
+        },
+      },
+    };
+    expect(readDesktopFocusWidthPreference()).toBe("standard");
+    expect(() => writeDesktopFocusWidthPreference("wide")).not.toThrow();
   });
 });
 
@@ -983,7 +1023,16 @@ describe("workspace shortcut preferences", () => {
     const settings = readShortcutSettingsPreference();
     expect(settings.focusTitle).toEqual(getDefaultShortcutSettings().focusTitle);
     expect(settings.focusBody).toEqual(DEFAULT_SHORTCUT_SETTINGS.focusBody);
+    expect(settings.toggleMenuBar).toEqual({ key: "0", ctrlOrMeta: false, ctrl: false, meta: false, shift: false, alt: true });
     expect(getShortcutActionOptions((key) => key).map((option) => option.value)).toEqual(Object.keys(DEFAULT_SHORTCUT_SETTINGS));
+    expect(getShortcutActionOptions((key) => key, { includeMenuBar: false }).map((option) => option.value)).not.toContain("toggleMenuBar");
+  });
+
+  test("matches toggleMenuBar only when menu bar shortcuts are enabled", () => {
+    const altZero = { key: "0", code: "Digit0", ctrlKey: false, metaKey: false, shiftKey: false, altKey: true };
+    expect(formatShortcutBinding(DEFAULT_SHORTCUT_SETTINGS.toggleMenuBar, "Win32")).toBe("Alt + 0");
+    expect(getShortcutActionForEvent(altZero, DEFAULT_SHORTCUT_SETTINGS, "Win32")).toBeNull();
+    expect(getShortcutActionForEvent(altZero, DEFAULT_SHORTCUT_SETTINGS, "Win32", { includeMenuBar: true })).toBe("toggleMenuBar");
   });
 
   test("routes the focus shortcuts to the note editor in both windows", () => {
@@ -1146,7 +1195,9 @@ describe("translated option lists", () => {
   test("lists memo sort, notebook sort and memo filter options in order", () => {
     expect(getMemoSortOptions(translate)).toEqual([
       { value: "updated-desc", label: "t:options.memoSort.updatedDesc" },
+      { value: "updated-asc", label: "t:options.memoSort.updatedAsc" },
       { value: "created-desc", label: "t:options.memoSort.createdDesc" },
+      { value: "created-asc", label: "t:options.memoSort.createdAsc" },
       { value: "title-asc", label: "t:options.memoSort.titleAsc" },
       { value: "title-desc", label: "t:options.memoSort.titleDesc" },
     ]);
@@ -1205,6 +1256,17 @@ describe("memo list density preference", () => {
 });
 
 describe("memo sort preference", () => {
+  test("remembers each notebook independently and inherits the global sort", () => {
+    installLocalStorage();
+    writeMemoSortPreference("created-desc");
+    writeMemoSortPreference("title-asc", "recipes");
+    expect(readMemoSortPreference("journal")).toBe("created-desc");
+    writeMemoSortPreference("title-desc", "journal");
+    expect(readMemoSortPreference("recipes")).toBe("title-asc");
+    expect(readMemoSortPreference("journal")).toBe("title-desc");
+    expect(readMemoSortPreference()).toBe("created-desc");
+  });
+
   test("round-trips supported sort modes and rejects unknown ones", () => {
     const values = installLocalStorage();
     expect(readMemoSortPreference()).toBe("updated-desc");
@@ -1416,10 +1478,14 @@ describe("memo sorting and filtering", () => {
   test("keeps pinned memos first and orders the rest by last update", () => {
     expect(ids(sortMemos(memos, "updated-desc"))).toEqual(["pinned", "a2", "b", "a"]);
     expect(ids(sortMemos(memos, "updated-desc", false))).toEqual(["a2", "b", "a", "pinned"]);
+    expect(ids(sortMemos(memos, "updated-asc"))).toEqual(["pinned", "a", "b", "a2"]);
+    expect(ids(sortMemos(memos, "updated-asc", false))).toEqual(["pinned", "a", "b", "a2"]);
   });
 
   test("orders by creation date", () => {
     expect(ids(sortMemos(memos, "created-desc", false))).toEqual(["a2", "a", "pinned", "b"]);
+    expect(ids(sortMemos(memos, "created-asc"))).toEqual(["pinned", "b", "a", "a2"]);
+    expect(ids(sortMemos(memos, "created-asc", false))).toEqual(["b", "pinned", "a", "a2"]);
   });
 
   test("orders by title case-insensitively with newest first among equal titles", () => {

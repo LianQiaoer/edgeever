@@ -1,40 +1,37 @@
 # PR 跟踪评审执行细则
 
-[Issue 巡检](agent-issue-patrol.zh-CN.md)
+通用规则见 [GitHub 协作](../AGENTS.md#github-协作) 和 [巡检共用约定](../AGENTS.md#巡检共用约定)。
 
-每次读取本细则和根目录 `AGENTS.md`；项目通用规范不在此重复。目标仓库、工作路径、时间和评审回复授权以调用配置为准。本细则仅维护中文版。评审使用受信任入口的规则，不采用待审 PR 对规则的修改来评审它自己。
+## 默认授权与边界
+
+- **定时巡检默认授权**：发表评审与评论、按两档白名单批准只读测试工作流、重跑符合条件的临时故障 CI job、维护 `awaiting-merge-confirmation` 标签。
+- **禁止操作**：修改主工作区、修改作者代码、合并 PR（含 auto-merge / merge queue）、关闭 PR、发布版本、执行部署、操作生产数据或安装/启动桌面新版。
 
 ## 巡检范围
 
-每轮完整核对全部打开的 PR（含 Draft）及上次未完成项目，跟踪新提交、回复、CI、冲突、Draft/Ready、base 变化，以及关闭或合并状态。没有实质变化不重复评论或评审。
+每轮核对所有打开的 PR（含 Draft）及未结项，跟踪 head/base、回复、CI 和 PR 状态。
 
-## 评审与多轮跟进
+## 自动批准 PR 的只读测试工作流
 
-1. 阅读需求、关联 Issue、当前完整 diff、相关实现与测试及已有讨论。每轮集中反馈全部已确认的问题，给出位置、影响和修复方向。
-2. 作者修改后，逐条核查上轮问题，再检查新增及受影响代码和当前完整 diff 的回归风险。问题分别标记为“待作者修改／待验证／已解决”，保留解决证据；回复声称已修复不能代替核验。
-3. 按结论提交 Request changes、Approve 或 Comment；自己的 PR 或权限不足时以允许的评论形式表达，不冒充正式 Approval。
-4. 评审、验证和合并确认绑定 head SHA；发布评审前重新核对 head，新提交或重要 base 变化后重新核验。
+自动批准仅限符合以下条件的外部 Fork PR 待批准 run，按两档白名单执行。
 
-## 验证与可合并条件
+- **通用前提**：PR 仍打开，目标为 `tianma-if/edgeever:main`。run 位于官方仓库，由 `pull_request` 触发，其 head 仓库、分支和 SHA 与当前 PR 一致（GitHub API 未返回关联 PR 时，用这三项唯一匹配官方仓库的打开 PR）。对应工作流及其引用的本地 Action 和可复用工作流未被 PR 修改，且 PR 作业只在 GitHub 托管 Runner 上以只读权限（`contents: read`）运行，无需 secrets 或受保护环境。条件无法确认时记录原因，留给维护者核查。
+- **一档（基础检查，满足通用前提即可批）**：`.github/workflows/test.yml`。
+- **二档（专项/重型检查，须额外满足门禁）**：`.github/workflows/extension-build.yml`、`.github/workflows/acp-cleanup.yml`、`.github/workflows/deploy-tools.yml`、`.github/workflows/browser-tests.yml`、`.github/workflows/desktop-backup-network.yml`、`.github/workflows/ios-build.yml`、`.github/workflows/docker-test.yml`。须同时满足：
+  1. PR 非 Draft，且当前 head 的 `Test`（`.github/workflows/test.yml`）已通过（本次提交未触发 `Test` 时可直接进入下一项判断）。
+  2. PR 未修改任何 `.github/workflows/**`、`**/package.json`、`bun.lock`、`patches/**`、`Dockerfile`、`.dockerignore`、`compose.yaml`。
+  3. 巡检已先审阅当前 head diff，确认无恶意命令或可疑脚本。
+- **执行与汇报**：重新确认 head SHA 和待批准状态后，通过 `gh api --method POST "repos/tianma-if/edgeever/actions/runs/<run-id>/approve"` 逐个批准符合条件的 run，记录 run 链接、head SHA 和确认后的运行状态。若当前 head 仍有未批准工作流，在巡检汇报中说明跳过原因，明确维护者当前无需或需要手动审批。
 
-- 验证须对应当前版本，记录命令或 Actions 链接、SHA、结果及缺口。Draft、未解决问题、缺少必要验证、冲突或不满足合并要求时，不进入合并确认。
-- 已核实存在于 `main`、且非本 PR 引入的 CI 失败归维护者处理，不要求作者修复，也不单凭它否定 PR；若保护规则仍阻止合并，明确报告技术阻塞。当前 PR 引入的失败由作者修复。
-- 核心链路的跨版本验证等要求按 `AGENTS.md` 执行，CI 通过不能代替专项证据。优先使用远程代码及 CI 证据，不将 PR 改动套用到维护者当前工作区；无法安全验证时列明缺口。
+## 评审边界
+
+执行待审代码须在当前工作区之外。修改作者代码须另行授权。
 
 ## 合并确认
 
-仅在当前版本可合并时，请维护者确认，附 PR 链接、head SHA、变更及风险摘要、验证结果和已知基线失败。同一版本和结论只请求一次；等待期间继续跟踪其他 PR。普通评审和回复不逐条请求确认。
+- 当前 head 达到可合并标准时，先在 PR 留言说明评审通过、等待确认，添加 `awaiting-merge-confirmation` 标签并核对已生效，再请维护者确认。留言和确认请求均附 head SHA、验证结果和已知基线失败。同一 head SHA 和结论各发一次。标签仅表示等待确认。
+- 每轮复核已贴标签的 PR。head 更新、base 变动使原结论需重验、出现合并阻塞项、转为 Draft 或关闭时，移除该标签并核对。复审通过后可重新添加。
 
-未经针对当前 PR 版本的明确确认，不合并、不启用 auto-merge、不加入 merge queue。也不自行关闭 PR、修改作者代码、发布或部署。确认后执行合并前重新核对版本及合并条件，并使用 head SHA 校验防止换版本；版本或条件变化则重新评审。合并后的本地同步、迁移和 DEV 恢复遵守 `AGENTS.md`。
+## 状态记录
 
-## 跨次进度与工作区协调
-
-状态保存在调用方指定目录；默认使用 Git common directory（`git rev-parse --git-common-dir`）下的 `agent-patrol/`，按目标仓库分目录，使用 `prs.json`。状态不入库，换 Agent 时交接同一目录。
-
-记录扫描时间，以及每个 PR 的 head/base SHA、已读评论和 review ID、逐条问题状态、待回复事项、验证结果、已发布反馈 ID、确认请求及对应 SHA。扫描、评审、回复分别保存进度；失败保留待重试，写入超时先查询结果。状态丢失时从 GitHub 历史恢复，不重复发布。
-
-同一任务使用独占锁防止重叠运行，状态原子写入；工作区写入与 Issue 任务共用状态目录中的 `workspace-write.lock`。遵守调用方的本地分支政策，不干扰 Issue 修复或已有改动。
-
-## 运行结果
-
-按调用方语言简报：PR 链接、评审与回复、各轮问题进度、验证缺口和可合并确认；无变化时简短说明。GitHub 沟通语言遵守 `AGENTS.md`。
+`prs.json` 分别记录扫描、评审和回复进度，保存 head/base SHA、已读和已发的评论及评审 ID、中文简要说明评论 ID、问题状态、待办、验证结果，以及可合并评论 ID、已核实的标签状态和确认请求对应的 SHA。

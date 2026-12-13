@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, ExternalLink, LoaderCircle, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
-import { buildGitHubFeedbackUrl, getMemoSaveErrorReasonKey, type DesktopOutboxItem, type Notebook } from "@edgeever/shared";
+import { AlertTriangle, LoaderCircle, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { buildGitHubDiagnosticFeedback, getMemoSaveErrorReasonKey, type DesktopOutboxItem, type Notebook } from "@edgeever/shared";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
 import { AppConfirmDialog } from "@/components/dialogs/ConfirmDialogs";
+import { GitHubMark } from "@/components/GitHubRepositoryLink";
 import { getShareableWebSystemInfoItems } from "@/components/settings/SystemInfoCard";
 import { api, getConfiguredDesktopApiBaseUrl } from "@/lib/api";
+import { copyTextToClipboard } from "@/lib/clipboard";
+import { formatTransferBytes } from "@/lib/desktop-resources";
 import {
   createDesktopSyncDiagnosticText,
   discardDesktopSyncIssue,
@@ -25,6 +29,30 @@ const isRecoverableMissingMemo = (item: DesktopOutboxItem) => item.kind === "mem
 
 const operationLabelKey = (kind: DesktopOutboxItem["kind"]) => `notebookPane.syncDetails.operations.${kind.replaceAll(".", "_")}`;
 
+const SyncReportManualField = ({ label, text }: { label: string; text: string }) => {
+  const { t } = useTranslation();
+  const [copyResult, setCopyResult] = useState<{ text: string; copied: boolean } | null>(null);
+  const copyStatus = copyResult?.text === text ? copyResult.copied : null;
+
+  return (
+    <div className="space-y-2">
+      <p className="text-sm text-muted-foreground">{t("notebookPane.syncDetails.reportPasteField", { field: label })}</p>
+      <Textarea aria-label={label} className="h-20 font-mono" readOnly value={text} />
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="outline" onClick={async () => {
+          const copied = await copyTextToClipboard(text).catch(() => false);
+          setCopyResult({ text, copied });
+        }}>
+          {t("notebookPane.syncDetails.reportCopyField", { field: label })}
+        </Button>
+        <span className="text-sm text-muted-foreground" role="status">
+          {copyStatus === null ? null : t(copyStatus ? "common.copied" : "systemInfo.copyFailed")}
+        </span>
+      </div>
+    </div>
+  );
+};
+
 export const DesktopSyncIssuesDialog = ({
   notebooks,
   onOpenChange,
@@ -38,6 +66,12 @@ export const DesktopSyncIssuesDialog = ({
 }) => {
   const { i18n, t } = useTranslation();
   const [items, setItems] = useState<DesktopOutboxItem[]>([]);
+  const [pendingStagedUploads, setPendingStagedUploads] = useState<Array<{
+    id: string;
+    name: string;
+    size: number;
+    uploadSession?: { uploadId: string; resourceId: string; uploadedBytes: number; byteSize: number } | null;
+  }>>([]);
   const [globalIssue, setGlobalIssue] = useState<DesktopGlobalSyncIssue | null>(null);
   const [loading, setLoading] = useState(false);
   const [workingId, setWorkingId] = useState<number | null>(null);
@@ -78,26 +112,25 @@ export const DesktopSyncIssuesDialog = ({
     () => new Intl.DateTimeFormat(i18n.language, { dateStyle: "short", timeStyle: "medium" }),
     [i18n.language],
   );
-  const reportIssueUrl = useMemo(() => buildGitHubFeedbackUrl({
-    contentHeading: t("notebookPane.syncDetails.reportContentHeading"),
-    contentPrompt: t("notebookPane.syncDetails.reportContentPrompt"),
-    diagnostics: {
-      heading: t("notebookPane.syncDetails.reportDiagnosticsHeading"),
-      notice: t("notebookPane.syncDetails.reportDiagnosticsNotice"),
-      text: createDesktopSyncDiagnosticText(items, globalIssue),
-    },
-    privacyNotice: t("feedback.privacyNotice"),
+  const reportIssue = useMemo(() => buildGitHubDiagnosticFeedback({
+    diagnostics: createDesktopSyncDiagnosticText(items, globalIssue),
     systemInfo: getShareableWebSystemInfoItems(t, i18n.language, {
       clientRuntime: clientRuntimeQuery.data,
       instance: healthQuery.data?.health,
       instanceVersion: releaseQuery.data?.version,
     }),
-    systemInfoHeading: t("feedback.systemInfoHeading"),
-    systemInfoNotice: t("feedback.systemInfoNotice"),
     titlePrefix: t("notebookPane.syncDetails.reportTitlePrefix"),
   }), [clientRuntimeQuery.data, globalIssue, healthQuery.data, i18n.language, items, releaseQuery.data, t]);
   const collectingSystemInfo = clientRuntimeQuery.isFetching || healthQuery.isFetching || releaseQuery.isFetching;
   const canReportIssue = (items.length > 0 || Boolean(globalIssue)) && !collectingSystemInfo;
+  const reportIssueContent = (
+    <>
+      {collectingSystemInfo
+        ? <LoaderCircle aria-hidden="true" className="h-4 w-4 shrink-0 animate-spin" />
+        : <GitHubMark className="h-4 w-4 shrink-0" />}
+      {t("notebookPane.syncDetails.reportIssue")}
+    </>
+  );
   const formatTime = (value: string | null | undefined) => {
     if (!value) return null;
     const time = new Date(value);
@@ -108,8 +141,14 @@ export const DesktopSyncIssuesDialog = ({
     setLoading(true);
     setError(null);
     try {
-      const details = await getDesktopSyncIssues();
+      const [details, stagedList, aliasList] = await Promise.all([
+        getDesktopSyncIssues(),
+        window.edgeeverDesktop?.listStagedResources?.().catch(() => []) ?? Promise.resolve([]),
+        window.edgeeverDesktop?.listStagedResourceAliases?.().catch(() => []) ?? Promise.resolve([]),
+      ]);
+      const aliasedIds = new Set(aliasList.map((entry) => entry.id));
       setItems(details.items);
+      setPendingStagedUploads(stagedList.filter((entry) => !aliasedIds.has(entry.id)));
       setGlobalIssue(details.globalIssue);
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : String(loadError));
@@ -174,9 +213,42 @@ export const DesktopSyncIssuesDialog = ({
 
           {error ? <p className="rounded-md bg-rose-50 px-3 py-2 text-sm text-rose-700" role="alert">{error}</p> : null}
           {loading ? <p className="py-8 text-center text-sm text-slate-500">{t("common.loading")}</p> : null}
-          {!loading && items.length === 0 && !globalIssue ? <p className="py-8 text-center text-sm text-slate-500">{t("notebookPane.syncDetails.empty")}</p> : null}
+          {!loading && items.length === 0 && pendingStagedUploads.length === 0 && !globalIssue ? <p className="py-8 text-center text-sm text-slate-500">{t("notebookPane.syncDetails.empty")}</p> : null}
 
           <div className="space-y-3">
+            {pendingStagedUploads.length > 0 ? (
+              <section className="rounded-lg border border-slate-200 bg-slate-50/80 p-4">
+                <p className="text-sm font-semibold text-slate-900">{t("notebookPane.syncDetails.stagedResumableTitle")}</p>
+                <div className="mt-2 space-y-2">
+                  {pendingStagedUploads.map((staged) => {
+                    const uploadedBytes = staged.uploadSession?.uploadedBytes ?? 0;
+                    const percent = staged.size > 0 ? Math.min(100, Math.round((uploadedBytes / staged.size) * 100)) : 0;
+                    return (
+                      <div key={staged.id} className="rounded-md border border-slate-200/80 bg-white px-3 py-2">
+                        <p className="truncate text-sm font-medium text-slate-800">{staged.name}</p>
+                        <p className="mt-0.5 text-xs text-slate-500">
+                          {uploadedBytes > 0
+                            ? t("notebookPane.syncDetails.stagedResumableProgress", {
+                                uploaded: formatTransferBytes(uploadedBytes),
+                                total: formatTransferBytes(staged.size),
+                                percent,
+                              })
+                            : t("notebookPane.syncDetails.stagedPendingUpload", {
+                                total: formatTransferBytes(staged.size),
+                              })}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="mt-3 flex justify-end">
+                  <Button size="sm" variant="outline" disabled={workingGlobal} onClick={() => void retryGlobalIssue()}>
+                    <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+                    {t("notebookPane.syncDetails.retry")}
+                  </Button>
+                </div>
+              </section>
+            ) : null}
             {globalIssue ? (
               <section className="rounded-lg border border-amber-200 bg-amber-50/60 p-4">
                 <div className="flex items-start gap-3">
@@ -242,21 +314,16 @@ export const DesktopSyncIssuesDialog = ({
             })}
           </div>
 
+          {canReportIssue && reportIssue.manualFields.map(({ label, text }) => (
+            <SyncReportManualField key={label} label={label} text={text} />
+          ))}
           <DialogFooter className="gap-2 sm:justify-between">
-            <Button variant="outline" disabled={!canReportIssue} asChild={canReportIssue}>
+            <Button variant="outline" className="whitespace-nowrap" disabled={!canReportIssue} asChild={canReportIssue}>
               {canReportIssue ? (
-                <a href={reportIssueUrl} target="_blank" rel="noopener noreferrer">
-                  <ExternalLink className="mr-1.5 h-4 w-4" />
-                  {t("notebookPane.syncDetails.reportIssue")}
+                <a href={reportIssue.url} target="_blank" rel="noopener noreferrer">
+                  {reportIssueContent}
                 </a>
-              ) : (
-                <span>
-                  {collectingSystemInfo
-                    ? <LoaderCircle className="mr-1.5 h-4 w-4 animate-spin" />
-                    : <ExternalLink className="mr-1.5 h-4 w-4" />}
-                  {t("notebookPane.syncDetails.reportIssue")}
-                </span>
-              )}
+              ) : reportIssueContent}
             </Button>
             <Button variant="outline" onClick={() => onOpenChange(false)}>{t("common.close")}</Button>
           </DialogFooter>

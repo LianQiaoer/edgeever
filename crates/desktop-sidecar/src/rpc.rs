@@ -13,13 +13,13 @@ use crate::catalog::{
 use crate::database::{backup_database, list_backups, restore_database};
 use crate::memo::{
     cache_memo_revision, create_memo, delete_memo, delete_memos, empty_trash, list_memo_revisions,
-    list_memos, memo_value, merge_memos, move_memos, pin_memos, restore_memo,
+    list_memos, list_todo_memos, memo_value, merge_memos, move_memos, pin_memos, restore_memo,
     restore_memo_revision, update_memo,
 };
 use crate::sync::{
     apply_sync_changes, prepare_sync_bootstrap, sync_outbox_ack, sync_outbox_discard,
-    sync_outbox_fail, sync_outbox_list, sync_outbox_recover_memo_update, sync_outbox_retry,
-    sync_status, SYNC_BOOTSTRAP_RESET_KEY,
+    sync_outbox_fail, sync_outbox_list, sync_outbox_recover_memo_update,
+    sync_outbox_remember_table, sync_outbox_retry, sync_status, SYNC_BOOTSTRAP_RESET_KEY,
 };
 use crate::{bool_param, set_meta, string_param};
 
@@ -64,6 +64,7 @@ pub(crate) fn handle(
         "sync.status" => sync_status(database),
         "sync.bootstrap.prepare" => prepare_sync_bootstrap(database, &request.params),
         "sync.outbox.list" => sync_outbox_list(database, &request.params),
+        "sync.outbox.rememberTable" => sync_outbox_remember_table(database, &request.params),
         "sync.outbox.ack" => sync_outbox_ack(database, &request.params),
         "sync.outbox.fail" => sync_outbox_fail(database, &request.params),
         "sync.outbox.retry" => sync_outbox_retry(database, &request.params),
@@ -112,7 +113,8 @@ pub(crate) fn handle(
             .map(|notebook| json!({ "notebook": notebook })),
         "notebook.update" => update_notebook(database, &request.params)
             .map(|notebook| json!({ "notebook": notebook })),
-        "notebook.delete" => delete_notebook(database, &request.params),
+        "notebook.delete" => delete_notebook(database, &request.params, false),
+        "notebook.trash" => delete_notebook(database, &request.params, true),
         "notebook.restore" => restore_notebook(database, &request.params)
             .map(|notebook| json!({ "notebook": notebook })),
         "template.list" => list_templates(database),
@@ -135,6 +137,7 @@ pub(crate) fn handle(
         "memo.pinBatch" => pin_memos(database, &request.params),
         "memo.merge" => merge_memos(database, &request.params),
         "memo.list" => list_memos(database, &request.params),
+        "memo.listTodoMemos" => list_todo_memos(database),
         "memo.get" => {
             let memo_id = string_param(&request.params, "memoId")?;
             memo_value(

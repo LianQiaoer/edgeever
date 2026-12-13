@@ -6,6 +6,12 @@
 
 在 **个人中心** → **API / MCP** 中为每个客户端单独创建 Token，然后点击 **复制 MCP 配置**。搜索和总结选 **只读访问**，需要新建或修改笔记时选 **完全访问**。如果 Token 泄露，在这里删除它并创建新的 Token。
 
+### 限制 Token 到特定笔记本
+
+选择 **自定义访问** 可保留全局完全权限，但将 Token 限制到一个笔记本白名单。勾选某本笔记本即同时开放其全部子笔记本（子本显示为继承）；需要缩小范围时，取消父本、单独勾选要开放的子本即可。白名单只有 **只读** / **读写** 一个级别，作用于整个白名单。未勾选的笔记本（包括之后新建的）对 Token 不可见；空白名单即无任何访问权限。已创建的 Token 可随时通过 **编辑 Token** 更改白名单与级别——Token 本身不变，新权限对下一次请求立即生效。创建表单默认选择 **完全访问**，可访问整个工作区。选择 **只读** 可授予整个工作区的读取权限，选择 **自定义访问** 可指定笔记本；自定义访问初始白名单为空，勾选前无笔记本访问权限。
+
+在笔记本白名单上线之前创建的 Token 不受限制，按原有方式继续使用。两个全工作区级操作不对受限 Token 开放：清空回收站、全工作区同步/备份导出。笔记模板与 AI 指令是无所属笔记本的工作区级资源，受限 Token 同样不可访问。
+
 远程客户端通过 Streamable HTTP 连接。使用实例地址加 `/mcp`，例如 `https://notes.example.com/mcp`，并发送 `Authorization: Bearer <token>`。请确认复制的地址指向你的 EdgeEver 实例。
 
 ### Cursor 等支持 `mcpServers` 的客户端
@@ -77,7 +83,7 @@ bun /path/to/edgeever/scripts/edgeever-mcp-stdio.mjs --profile personal
 
 可以在客户端自定义指令、`AGENTS.md` 或 `CLAUDE.md` 中加一条规则。例如「新笔记放进『Agent 笔记』，先搜索同主题笔记。删除或合并前先征得我的同意。」
 
-使用 `get_memo` 读取普通笔记，或在 `list_memos` 中设置 `includeContent: true` 获取全文时，响应会提供笔记元数据和一份 `contentMarkdown` 正文。已有集成如果读取 `contentJson` 或 `contentText`，请传入 `format: "all"` 以保留原有响应。
+使用 `get_memo`、`create_memo`、`update_memo` 读写普通笔记，或在 `list_memos` 中设置 `includeContent: true` 获取全文时，响应会提供笔记元数据和一份 `contentMarkdown` 正文。已有集成如果读取 `contentJson` 或 `contentText`，请传入 `format: "all"` 以保留原有响应。
 
 使用 `search_memos` 进行关键词搜索时，如果能在正文中定位查询词或其中的词项，结果还会包含最多 200 个字符的 `snippet` 命中片段，并保留原有 `excerpt` 摘要。无法定位正文命中的结果（包括仅标题或标签命中）沿用现有摘要。如果答案涉及片段外的上下文，请继续读取笔记全文。
 
@@ -91,7 +97,15 @@ bun /path/to/edgeever/scripts/edgeever-mcp-stdio.mjs --profile personal
 
 每个 URL 只接受一个与声明大小和类型完全一致的文件，最大 100 MiB，有效期 15 分钟。大小或类型不符的请求会被拒绝，但不会消耗该 URL；重复一次已成功的上传会返回相同的 `resourceId`。创建它的 Token 被撤销或失去 `write:resources` 权限后，URL 也随之失效。上传后 24 小时内未绑定到笔记的文件会被删除。每个工作区最多同时保留 20 个未使用的 URL 和 100 个未绑定文件（共 1 GiB）。绑定文件需要 `write:resources` 权限。
 
-## 4. 排障
+## 4. 管理与使用外部连接器
+
+拥有**完整工作区权限**（非指定笔记本白名单受限）的 MCP Token 可以由 Agent 协助配置和操作外部连接器（Notion、飞书文档、IMAP 邮箱及后续生态连接器）：
+
+1. 先调用 `list_connector_providers` 获取可用连接器及其 `credentialFields`、`bindingFields`、`pushTargetFields` 字段定义，无需硬编码字段名。
+2. 调用 `create_connector` / `update_connector` 写入配置与密钥（密钥只写不读，服务端加密存储，MCP 永不返回明文），并可用 `test_connector` 校验连通性（仅桌面端可用的连接器如 IMAP 需在桌面端测试与拉取）。
+3. 调用 `browse_connector` 浏览远端文档，调用 `create_connector_binding` / `update_connector_binding` / `run_connector_binding` 配置目标笔记本、标签、桌面端定时计划并触发增量拉取；调用 `push_memo_to_connector` 将笔记推送或更新到外部文档（远端存在较新改动时会默认拦截，需显式传 `force: true` 覆盖）。
+
+## 5. 排障
 
 | 现象 | 原因与处理 |
 |---|---|

@@ -1,4 +1,7 @@
+import { compareMemoTitleOrder } from "@edgeever/shared/memo-title";
+import { materializeTableChanges } from "@/lib/table-sync";
 import { clearAiBodyDraftScope } from "./ai-body-draft-store";
+import { summarizeResources } from "@/lib/resource-summary-cache";
 import {
   DEFAULT_MEMO_TITLE,
   createExcerpt,
@@ -9,8 +12,12 @@ import {
   markdownToDoc,
   mergeMemoDocs,
   getDiagramSummary,
+  getImageOnlyDocumentImages,
   getInfographicSummary,
   getPosterSummary,
+  getWhiteboardSummary,
+  hasWhiteboardDocumentMarker,
+  isWhiteboardInternalResourceFilename,
   getTableSummary,
   getNotebookDescendantIds,
   resolveMemoContentDoc,
@@ -24,6 +31,10 @@ import {
   type TagSummary,
   type TiptapDoc,
 } from "@edgeever/shared";
+import {
+  buildClientSearchPlan,
+  filterAndRankByClientSearchPlan,
+} from "@edgeever/shared/search-segmentation";
 import { liveQuery } from "dexie";
 import type { MemoFilterMode, MemoSortMode } from "@/lib/app-helpers";
 import { api, type SyncChangesResponse } from "@/lib/api";
@@ -33,6 +44,7 @@ import { NotebookNotEmptyError, notebooksBlockedByPendingDeletes } from "@/lib/n
 import { isBrowserOffline } from "@/lib/network-status";
 import { parseTagsText } from "@/lib/utils";
 import { createClientUuid } from "@/lib/client-id";
+import { getLocalActionQueueId } from "@/lib/sync-queue";
 
 export type LocalMemoListParams = {
   notebookId?: string | null;
@@ -87,6 +99,7 @@ const toSummary = (memo: MemoDetail): MemoSummary => ({
   ...getDiagramSummary(memo.contentMarkdown),
   ...getInfographicSummary(memo.contentMarkdown),
   ...getPosterSummary(memo.contentMarkdown),
+  ...getWhiteboardSummary(memo.contentMarkdown),
   ...getTableSummary(memo.contentMarkdown),
   tags: memo.tags,
   isPinned: memo.isPinned,
@@ -177,7 +190,7 @@ const performSyncLocalMirror = async (scope: string) => {
   }
 
   let currentCursor = cursor;
-  let response = await api.syncChanges({ cursor: currentCursor, limit: CHANGE_PAGE_SIZE });
+  let response = await api.syncChanges({ cursor: currentCursor, limit: CHANGE_PAGE_SIZE, tableRecords: true });
 
   if (hasSyncStateReset(
     { cursor: currentCursor, syncIdentity: storedIdentity },
@@ -193,12 +206,13 @@ const performSyncLocalMirror = async (scope: string) => {
   }
 
   while (response.changes.length > 0) {
-    await applyChanges(scope, response.changes);
+    const changes = await materializeTableChanges(response.changes, (id) => localDb.memos.get([scope, id]));
+    await applyChanges(scope, changes);
     changed += response.changes.length;
     currentCursor = response.cursor;
     await setMeta(scope, SYNC_CURSOR_KEY, String(currentCursor));
     if (!response.hasMore) break;
-    response = await api.syncChanges({ cursor: currentCursor, limit: CHANGE_PAGE_SIZE });
+    response = await api.syncChanges({ cursor: currentCursor, limit: CHANGE_PAGE_SIZE, tableRecords: true });
   }
 
   if (response.syncIdentity) {
@@ -226,8 +240,15 @@ export const syncLocalMirror = (scope: string) => {
 };
 
 export const listLocalNotebooks = async (scope: string): Promise<{ notebooks: Notebook[] }> => {
-  const notebooks = await localDb.notebooks.where("scope").equals(scope).toArray();
-  const memos = await localDb.memos.where("scope").equals(scope).toArray();
+  const createKeyPrefix = getLocalActionQueueId(scope, "notebook.create", "");
+  const [notebooks, pendingCreateKeys, memos] = await localDb.transaction(
+    "r", [localDb.notebooks, localDb.syncQueue, localDb.memos], () => Promise.all([
+      localDb.notebooks.where("scope").equals(scope).toArray(),
+      localDb.syncQueue.where(":id").startsWith(createKeyPrefix).primaryKeys(),
+      localDb.memos.where("scope").equals(scope).toArray(),
+    ]),
+  );
+  const pendingCreateIds = new Set(pendingCreateKeys.map((key) => key.slice(createKeyPrefix.length)));
   const activeMemos = memos.filter((memo) => !memo.isDeleted);
   const counts = new Map<string, { count: number; last: string | null }>();
 
@@ -243,6 +264,7 @@ export const listLocalNotebooks = async (scope: string): Promise<{ notebooks: No
       .sort((left, right) => left.sortOrder - right.sortOrder || left.name.localeCompare(right.name))
       .map(({ scope: _scope, ...notebook }) => ({
         ...notebook,
+        pendingCreation: pendingCreateIds.has(notebook.id),
         memoCount: counts.get(notebook.id)?.count ?? 0,
         lastMemoUpdatedAt: counts.get(notebook.id)?.last ?? null,
       })),
@@ -252,7 +274,6 @@ export const listLocalNotebooks = async (scope: string): Promise<{ notebooks: No
 export const listLocalMemos = async (scope: string, params: LocalMemoListParams): Promise<LocalMemoListResponse> => {
   let memos = await localDb.memos.where("scope").equals(scope).toArray();
   const notebookIds = params.notebookIds ?? (params.notebookId ? [params.notebookId] : null);
-  const q = params.q?.trim().toLocaleLowerCase();
   const tag = params.tag?.trim().toLocaleLowerCase();
 
   memos = memos.filter((memo) => {
@@ -262,20 +283,32 @@ export const listLocalMemos = async (scope: string, params: LocalMemoListParams)
     if (params.filter === "tagged" && memo.tags.length === 0) return false;
     if (params.filter === "untagged" && memo.tags.length > 0) return false;
     if (params.filter === "pinned" && !memo.isPinned) return false;
-    if (q && ![memo.title || DEFAULT_MEMO_TITLE, memo.excerpt, memo.contentText, memo.tags.join(" ")].some((value) => value?.toLocaleLowerCase().includes(q))) return false;
     return true;
   });
 
-  memos.sort((left, right) => {
+  const compareMemos = (left: LocalMemo, right: LocalMemo) => {
     if (params.trash) return (right.deletedAt ?? "").localeCompare(left.deletedAt ?? "") || right.id.localeCompare(left.id);
+    if (left.isPinned !== right.isPinned) return left.isPinned ? -1 : 1;
     if (params.sort === "created-desc") return right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id);
+    if (params.sort === "created-asc") return left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id);
+    if (params.sort === "updated-asc") return left.updatedAt.localeCompare(right.updatedAt) || left.id.localeCompare(right.id);
     if (params.sort === "title-asc" || params.sort === "title-desc") {
-      const titleCompare = (left.title || left.excerpt).localeCompare(right.title || right.excerpt, "zh-CN");
-      if (titleCompare !== 0) return params.sort === "title-desc" ? -titleCompare : titleCompare;
-      return right.updatedAt.localeCompare(left.updatedAt);
+      return compareMemoTitleOrder(left, right, params.sort);
     }
-    return Number(right.isPinned) - Number(left.isPinned) || right.updatedAt.localeCompare(left.updatedAt) || right.id.localeCompare(left.id);
-  });
+    return right.updatedAt.localeCompare(left.updatedAt) || right.id.localeCompare(left.id);
+  };
+
+  if (params.q?.trim()) {
+    const plan = buildClientSearchPlan(params.q);
+    memos = filterAndRankByClientSearchPlan(
+      memos,
+      plan,
+      (memo) => `${memo.title || DEFAULT_MEMO_TITLE} ${memo.excerpt ?? ""} ${memo.contentText ?? ""} ${memo.tags.join(" ")}`.toLocaleLowerCase(),
+      compareMemos,
+    ).items;
+  } else {
+    memos.sort(compareMemos);
+  }
 
   const totalCount = memos.length;
   const offset = Math.max(0, params.offset ?? 0);
@@ -298,7 +331,8 @@ export const putLocalMemo = async (scope: string, memo: MemoDetail) => {
   await localDb.memos.put({ ...memo, scope });
 };
 
-export const isLocalMemoId = (memoId: string) => memoId.startsWith("local_");
+export const isLocalMemoId = (memoId: string) =>
+  memoId.startsWith("local_") || memoId.startsWith("memo_local_");
 
 export const createLocalMemo = async (
   scope: string,
@@ -444,6 +478,7 @@ export const putLocalMemoUpdate = async (
     contentJson: input.contentJson,
     contentMarkdown: input.contentMarkdown ?? docToMarkdown(input.contentJson),
     contentText,
+    sharedTableRevision: undefined,
     updatedAt: new Date().toISOString(),
   };
   await putLocalMemo(scope, updatedMemo);
@@ -475,17 +510,36 @@ export const putLocalMemoRevisions = async (scope: string, revisions: MemoRevisi
   await localDb.revisions.bulkPut(revisions.map((revision): LocalRevision => ({ ...revision, scope })));
 };
 
-const getResourceSummary = (resources: ResourceListItem[]) => ({
-  totalCount: resources.length,
-  totalBytes: resources.reduce((total, resource) => total + resource.byteSize, 0),
-  imageCount: resources.filter((resource) => resource.kind === "image").length,
-  attachmentCount: resources.filter((resource) => resource.kind === "attachment").length,
-});
+export const getLocalResource = async (scope: string, resourceId: string): Promise<ResourceListItem | null> => {
+  const stored = await localDb.resources.get([scope, resourceId]);
+  if (!stored) return null;
+  const { scope: _scope, ...resource } = stored;
+  return resource;
+};
 
-export const listLocalResources = async (scope: string): Promise<{ resources: ResourceListItem[]; summary: ReturnType<typeof getResourceSummary> }> => {
+export const listLocalResources = async (scope: string): Promise<{ resources: ResourceListItem[]; summary: ReturnType<typeof summarizeResources> }> => {
   const stored = await localDb.resources.where("scope").equals(scope).sortBy("updatedAt");
-  const resources = stored.reverse().map(({ scope: _scope, ...resource }) => resource);
-  return { resources, summary: getResourceSummary(resources) };
+  const rawResources = stored.reverse().map(({ scope: _scope, ...resource }) => resource);
+  const candidateMemoIds = [...new Set(
+    rawResources
+      .filter((resource) => isWhiteboardInternalResourceFilename(resource.filename))
+      .map((resource) => resource.memoId),
+  )];
+  const whiteboardMemoIds = new Set<string>();
+  if (candidateMemoIds.length > 0) {
+    const memos = await localDb.memos.bulkGet(candidateMemoIds.map((id) => [scope, id]));
+    for (const memo of memos) {
+      if (memo && (memo.whiteboard || hasWhiteboardDocumentMarker(memo.contentMarkdown))) {
+        whiteboardMemoIds.add(memo.id);
+      }
+    }
+  }
+  const resources = whiteboardMemoIds.size > 0
+    ? rawResources.filter(
+      (resource) => !(isWhiteboardInternalResourceFilename(resource.filename) && whiteboardMemoIds.has(resource.memoId)),
+    )
+    : rawResources;
+  return { resources, summary: summarizeResources(resources) };
 };
 
 export const replaceLocalResources = async (scope: string, resources: ResourceListItem[]) => {
@@ -576,17 +630,27 @@ export const deleteLocalNotebook = async (scope: string, notebookId: string) => 
 const isProtectedInboxNotebook = (notebook: Pick<Notebook, "id" | "slug">) =>
   notebook.slug === "inbox" || notebook.id === "nb_inbox" || notebook.id.endsWith("_inbox");
 
-// Removes the notebook and its empty descendants. Ids are leaves-first so a
-// server that still deletes one notebook at a time can apply them in order.
-export const deleteLocalNotebookTree = async (scope: string, notebookId: string) => {
-  const { notebooks } = await listLocalNotebooks(scope);
+// Return IDs leaves-first for queued empty-notebook deletes on older servers.
+export const deleteLocalNotebookTree = async (scope: string, notebookId: string, includeNotes = false) => {
+  const notebooks = await localDb.notebooks.where("scope").equals(scope).toArray();
   const ids = getNotebookDescendantIds(notebooks, notebookId);
   const idSet = new Set(ids);
-  const selected = notebooks.filter((notebook) => idSet.has(notebook.id));
-  if (selected.length === 0) return [notebookId];
-  if (selected.some((notebook) => notebook.memoCount > 0)) throw new NotebookNotEmptyError();
-  if (selected.some((notebook) => isProtectedInboxNotebook(notebook))) throw new Error("inbox_not_deletable");
-  await Promise.all(selected.map((notebook) => localDb.notebooks.delete([scope, notebook.id])));
+  if (notebooks.some((notebook) => idSet.has(notebook.id) && isProtectedInboxNotebook(notebook))) {
+    throw new Error("inbox_not_deletable");
+  }
+  const activeMemos = localDb.memos.where("notebookId").anyOf(ids)
+    .filter((memo) => memo.scope === scope && !memo.isDeleted);
+  if (includeNotes) {
+    const now = new Date().toISOString();
+    await activeMemos.modify((memo) => {
+      memo.isDeleted = true;
+      memo.deletedAt = now;
+      memo.updatedAt = now;
+    });
+  } else if (await activeMemos.first()) {
+    throw new NotebookNotEmptyError();
+  }
+  await localDb.notebooks.bulkDelete(ids.map((id) => [scope, id]));
   return [...ids].reverse();
 };
 
@@ -603,7 +667,8 @@ export const readNotebookSyncGuards = async (scope: string) => {
       const temporaryId = (item.payload as { temporaryId?: unknown }).temporaryId;
       if (typeof temporaryId === "string" && temporaryId.length > 0) pendingCreateIds.add(temporaryId);
     }
-    if (item.kind !== "notebook.delete" || (item.status !== "pending" && item.status !== "syncing")) continue;
+    if ((item.kind !== "notebook.delete" && item.kind !== "notebook.trash")
+      || (item.status !== "pending" && item.status !== "syncing")) continue;
     const payload = item.payload as { notebookId?: unknown; notebookIds?: unknown };
     if (typeof payload.notebookId === "string") pendingDeleteIds.add(payload.notebookId);
     if (Array.isArray(payload.notebookIds)) {
@@ -798,7 +863,7 @@ export const mergeLocalMemos = async (scope: string, input: { memoIds: string[];
   if (sources.length < 2) return null;
   const sourceDocs = sources.map((memo) => {
     const doc = resolveMemoContentDoc(memo.contentJson, memo.contentMarkdown);
-    if (!docToText(doc).trim() && memo.contentText.trim()) {
+    if (!docToText(doc).trim() && memo.contentText.trim() && !getImageOnlyDocumentImages(doc)) {
       throw new Error("Source note content could not be recovered safely. Merge was cancelled.");
     }
     return doc;
@@ -847,8 +912,12 @@ export const deleteLocalMemo = async (scope: string, memoId: string, permanent =
 export const restoreLocalMemo = async (scope: string, memoId: string) => {
   const memo = await getLocalMemo(scope, memoId);
   if (!memo) return;
+  const notebook = await getLocalNotebook(scope, memo.notebookId);
+  const inbox = notebook ? null : await localDb.notebooks.where("scope").equals(scope)
+    .filter(isProtectedInboxNotebook).first();
   await putLocalMemo(scope, {
     ...memo,
+    notebookId: inbox?.id ?? memo.notebookId,
     isDeleted: false,
     deletedAt: null,
     updatedAt: new Date().toISOString(),

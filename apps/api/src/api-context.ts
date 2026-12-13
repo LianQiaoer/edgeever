@@ -1,12 +1,19 @@
 import type { Context } from "hono";
+import type { ConnectorRegistry } from "@edgeever/connectors";
+import type { TokenNotebookAccess, TokenNotebookAccessLevel } from "@edgeever/shared";
 import type { CloudflareStorageBindings } from "./cloudflare-storage-adapter";
 import type { StorageAdapter } from "./storage-contract";
+import type { PosterRenderRequest, requestPosterRender } from "./poster-render-service";
 
 export type Bindings = {
   /** Runtime driver for public-only egress; no platform-specific business logic. */
   publicNetworkFetch?: (input: string, init: RequestInit) => Promise<Response>;
+  /** Optional connector registry override (primarily for tests); Cloudflare and Docker servers share the universal registry. */
+  connectorRegistry?: ConnectorRegistry;
   /** The only persistence dependency exposed to application code. */
   storage: StorageAdapter;
+  enqueuePosterRender?: (input: PosterRenderRequest) => ReturnType<typeof requestPosterRender>;
+  connectPosterRenderEvents?: (request: Request, workspace: string) => Response | Promise<Response>;
   EDGE_EVER_AUTH_USERNAME?: string;
   EDGE_EVER_RUNTIME?: string;
   EDGE_EVER_CONTAINER_IMAGE?: string;
@@ -32,15 +39,21 @@ export type Bindings = {
   EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY?: string;
   EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS?: string;
   EDGE_EVER_DEMO_MODE?: string;
+  EDGE_EVER_DEMO_RESET_CRON?: string;
   EDGE_EVER_LOCAL_DEMO_SEED?: string;
   EDGE_EVER_ALLOW_UNAUTHENTICATED?: string;
   /** HTTPS URL of the signed community registry. Unset disables the catalog. */
   EDGE_EVER_COMMUNITY_REGISTRY_URL?: string;
 };
 
-export type WorkerBindings = Omit<Bindings, "storage" | "publicNetworkFetch" | "deploymentVersionCreatedAt"> & CloudflareStorageBindings & {
+export type WorkerBindings = Omit<
+  Bindings,
+  "storage" | "publicNetworkFetch" | "connectorRegistry" | "deploymentVersionCreatedAt"
+  | "enqueuePosterRender" | "connectPosterRenderEvents"
+> & CloudflareStorageBindings & {
   ASSETS: Fetcher;
   CF_VERSION_METADATA?: { timestamp?: string };
+  POSTER_RENDER_EVENTS?: DurableObjectNamespace;
 };
 
 export type AuthContext = {
@@ -54,6 +67,14 @@ export type AuthContext = {
   role: "owner" | "member";
   sessionId?: string;
   tokenId?: string;
+  /**
+   * Per-notebook grants from the API token. `null` for interactive sessions
+   * and unrestricted tokens; resolved to effective notebook ids per request
+   * through `resolveNotebookAccess`.
+   */
+  notebookAccess?: TokenNotebookAccess[] | null;
+  /** The single access level applied to the whole notebook whitelist. */
+  notebookAccessLevel?: TokenNotebookAccessLevel;
   /** Recovery-code session that must rebind TOTP before any other access. */
   mfaRestricted?: boolean;
 };

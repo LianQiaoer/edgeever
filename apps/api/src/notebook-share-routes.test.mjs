@@ -11,6 +11,10 @@ import { hashPassword } from "./auth-crypto";
 import { registerPublicShareRoutes } from "./share-routes";
 import { renderNotebookSitePage } from "./notebook-site-page";
 import { PUBLIC_PAGE_ROBOTS } from "@edgeever/shared/public-page-headers";
+import { serializeTableDocument } from "@edgeever/shared";
+import { createMemoRecord } from "./memo-service";
+import { listMemos } from "./memo-list-service";
+import { SharedTableMigration } from "./table-storage-migration";
 
 const databases = [];
 afterEach(() => databases.splice(0).forEach((db) => db.close()));
@@ -57,6 +61,10 @@ const fixture = (legacyHash) => {
     db.run(
       "INSERT INTO memo_contents (memo_id, content_json, content_markdown, content_hash) VALUES (?, ?, ?, ?)",
       [id, '{"type":"doc","content":[]}', id, id],
+    );
+    db.run(
+      "INSERT INTO memo_search_documents (memo_id, title, content_text, tags) VALUES (?, ?, '', '')",
+      [id, id],
     );
     db.run(
       "INSERT INTO resources (id, memo_id, object_key, kind, mime_type, byte_size) VALUES (?, ?, ?, 'image', 'image/png', 10)",
@@ -131,6 +139,33 @@ const manage = (f, path, body, init = {}) => f.app.request(`/api/v1/notebooks/ro
 }, f.environment);
 
 describe("public notebook site controls", () => {
+  test("existing shares retain natural title order and can save the reverse order on the same link", async () => {
+    const f = fixture();
+    f.db.run(`UPDATE memos SET title = CASE id
+      WHEN 'memo_root' THEN 'Day 00' WHEN 'memo_child' THEN 'Day 10' ELSE 'Day 2' END,
+      is_pinned = (id = 'memo_child'), updated_at = CASE WHEN id = 'memo_grand' THEN '2025-01-01' ELSE '2025-01-02' END`);
+    f.db.run("UPDATE notebooks SET parent_id = 'root', name = 'Section 10' WHERE id = 'grandchild'");
+    f.db.run("UPDATE notebooks SET name = 'Section 2' WHERE id = 'child'");
+    const directory = async () => (await (await f.request()).json()).share;
+    expect((await directory()).memos.map((memo) => memo.title)).toEqual(["Day 10", "Day 00", "Day 2"]);
+
+    f.db.run("UPDATE notebook_shares SET site_settings_json = ?", [JSON.stringify({ sortMode: "title", footerText: "Example" })]);
+    const ascending = await directory();
+    expect(ascending.memos.map((memo) => memo.title)).toEqual(["Day 00", "Day 2", "Day 10"]);
+    expect(ascending.notebooks.filter((notebook) => notebook.parentId).map((notebook) => notebook.name))
+      .toEqual(["Section 2", "Section 10"]);
+
+    const saved = await manage(f, "/site", { settings: { sortMode: "title-desc" } });
+    expect(saved.status).toBe(200);
+    const { share } = await saved.json();
+    expect(share).toMatchObject({ token, siteSettings: { sortMode: "title-desc", footerText: "Example" } });
+    const descending = await directory();
+    expect(descending.settings.sortMode).toBe("title-desc");
+    expect(descending.memos.map((memo) => memo.title)).toEqual(["Day 10", "Day 2", "Day 00"]);
+    expect(descending.notebooks.filter((notebook) => notebook.parentId).map((notebook) => notebook.name))
+      .toEqual(["Section 10", "Section 2"]);
+  });
+
   test("old share upgrade preserves scope, token, and password while settings patch is independent", async () => {
     const f = fixture(await hashPassword("old-password"));
     const before = f.db.query("SELECT token, password_hash FROM notebook_shares").get();
@@ -231,6 +266,7 @@ describe("public notebook site controls", () => {
     expect(nextExcluded.memos.map((memo) => memo.id)).toEqual(["memo_child"]);
     expect(nextExcluded.nextCursor).toBeNull();
     f.db.run("UPDATE memo_contents SET content_text = 'OwnerBodyNeedle 中文正文检索' WHERE memo_id = 'bulk_075'");
+    f.db.run("INSERT OR REPLACE INTO memo_search_documents (memo_id, title, content_text, tags) VALUES ('bulk_075', 'bulk_075', 'OwnerBodyNeedle 中文正文检索', '')");
     for (const q of ["OwnerBodyNeedle", "正文检索"]) {
       const found = await (await manage(f, `/memos?q=${encodeURIComponent(q)}`)).json();
       expect(found.memos.map((memo) => memo.id)).toEqual(["bulk_075"]);
@@ -271,6 +307,32 @@ describe("public notebook site controls", () => {
     const multiword = await (await f.request("/search?q=Alpha%20Omega")).json();
     expect(multiword.memos[0].excerpt).toContain("Alpha");
     expect(multiword.memos[0].excerpt).toContain("Omega");
+  });
+
+  test("matches shared cells by substring and across rows without exposing excluded or private tables", async () => {
+    const f = fixture();
+    const db = f.environment.storage.db;
+    const migration = new SharedTableMigration(db);
+    await migration.start();
+    while ((await migration.advance()).phase === "copying") {}
+    await migration.activate();
+    const contentMarkdown = serializeTableDocument({ schemaVersion: 1, fields: [{ id: "name", name: "Name", type: "text" }], view: { filters: [], sort: null }, records: [
+      { id: "row1", cells: { name: "CustomerAlphaBeta 新项目验收" } }, { id: "row2", cells: { name: "RoadmapGamma" } },
+    ] });
+    const create = (notebookId) => createMemoRecord(db, auth.workspaceId, { notebookId, title: notebookId, contentMarkdown }, auth, "test");
+    const visible = await create("root");
+    const excluded = await create("child");
+    await create("private");
+    expect((await manage(f, `/memos/${excluded.id}`, { excluded: true })).status).toBe(200);
+    for (const q of ["Alpha", "项目", "CustomerAlphaBeta RoadmapGamma"]) {
+      const search = `q=${encodeURIComponent(q)}`;
+      const publicResult = await (await f.request(`/search?${search}`)).json();
+      expect(publicResult.memos.map(({ id }) => id)).toEqual([visible.id]);
+      const adminResult = await (await manage(f, `/memos?${search}`)).json();
+      expect(adminResult.memos.map(({ id }) => id).sort()).toEqual([visible.id, excluded.id].sort());
+      const list = await listMemos(db, { workspaceId: auth.workspaceId, notebookId: "root", query: q });
+      expect(list.memos.map(({ id }) => id)).toEqual([visible.id]);
+    }
   });
 
   test("rejects invalid targets, unknown settings, non-HTTPS URLs and oversized merged settings", async () => {
@@ -836,4 +898,43 @@ test("missing deployment keys reject regeneration without changing the existing 
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ password: "existing12" }),
   })).status).toBe(200);
+});
+
+test("blocks creating, updating, and serving public notebook shares and sites in demo mode", async () => {
+  const f = fixture();
+  const demoEnv = { ...f.environment, EDGE_EVER_DEMO_MODE: "true" };
+
+  const created = await f.app.request("/api/v1/notebooks/child/share", { method: "POST" }, demoEnv);
+  expect(created.status).toBe(403);
+  expect((await created.json()).error.code).toBe("demo_mode_restricted");
+
+  const patched = await f.app.request("/api/v1/notebooks/root/share", {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ passwordProtected: true }),
+  }, demoEnv);
+  expect(patched.status).toBe(403);
+
+  const sitePatched = await f.app.request("/api/v1/notebooks/root/share/site", {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ siteSlug: "demo-docs" }),
+  }, demoEnv);
+  expect(sitePatched.status).toBe(403);
+
+  const exclusionPatched = await f.app.request("/api/v1/notebooks/root/share/memos/memo_child", {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ excluded: true }),
+  }, demoEnv);
+  expect(exclusionPatched.status).toBe(403);
+
+  expect((await f.app.request(`/api/public/notebook-shares/${token}`, {}, demoEnv)).status).toBe(404);
+  const rendered = await renderNotebookSitePage(
+    new Request(`https://demo.edgeever.org/share/notebook/${token}`),
+    f.environment.storage.db,
+    async () => new Response("<html><head><title>App</title></head><body></body></html>"),
+    { demoMode: true },
+  );
+  expect(rendered.status).toBe(404);
 });

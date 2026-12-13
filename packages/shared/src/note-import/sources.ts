@@ -3,6 +3,7 @@ import { extract } from "it-tar";
 import type { ImportFile, ImportIndex, ImportIssue, SourceEntry } from "./types";
 import { IMPORT_CHUNK_BYTES } from "./types";
 import { ImportByteStore } from "./byte-store";
+import { createClientUuid } from "../client-id";
 
 export const basename = (path: string) => path.split("/").at(-1) ?? path;
 export const dirname = (path: string) => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
@@ -21,7 +22,7 @@ const ignored = (path: string) => path.split("/").some(part => [".obsidian", ".g
 const notionPartZip = /^Export(?:Block)?-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}-Part-[1-9]\d*\.zip$/i;
 export const addIssue = async (index: ImportIndex, code: string, path: string, severity: ImportIssue["severity"] = "error", detail?: string) => {
   // Index pages are key-ordered: show blocking errors before paginating warnings.
-  const key = `${severity === "error" ? "0" : "1"}-${crypto.randomUUID()}`;
+  const key = `${severity === "error" ? "0" : "1"}-${createClientUuid()}`;
   await index.put("issue", key, { key, code, path, severity, ...(detail ? { detail } : {}) });
 };
 
@@ -65,7 +66,7 @@ class StagedZipReader extends Reader<null> {
 export class ImportSources {
   private zips = new Map<number, { reader: ZipReader<unknown>; entries: Map<string, Entry> }>();
   private zipRoots = new Map<number, string>();
-  constructor(private files: ImportFile[], private index: ImportIndex) {}
+  constructor(private files: ImportFile[], private index: ImportIndex, private exactPathsOnly: boolean) {}
   private async add(entry: SourceEntry) {
     let path: string;
     try { path = normalPath(entry.path); } catch { await addIssue(this.index, "outsideRoot", entry.path); return; }
@@ -75,6 +76,7 @@ export class ImportSources {
     if (await this.index.get("entry", path)) { await addIssue(this.index, "duplicatePath", path); return; }
     entry = { ...entry, key: path, path };
     await this.index.put("entry", path, entry);
+    if (this.exactPathsOnly) return path;
     const name = basename(path);
     const aliases = await this.index.get<string[]>("alias", name) ?? [];
     await this.index.put("alias", name, [...aliases, path]);

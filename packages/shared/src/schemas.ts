@@ -2,6 +2,7 @@ import { isValidMemoShareSlug, PUBLISHED_NOTE_BODY_FONTS } from "./sharing";
 import { z } from "zod";
 import {
   MAX_NOTE_PROSE_CSS_BYTES,
+  NOTE_PROSE_CODE_COLLAPSE_STYLES,
   NOTE_PROSE_PALETTE_CHOICES,
 } from "./note-prose";
 import {
@@ -88,6 +89,7 @@ export const TemplateUseSchema = z.object({
   // The client's UI language. Default templates nobody edited are used in
   // this language; without it every template is used as stored.
   locale: z.string().trim().min(1).max(64).optional(),
+  timeZone: z.string().trim().min(1).max(64).optional(),
 });
 
 const ScheduledPluginCommandPayloadSchema = z.object({
@@ -261,11 +263,59 @@ export const UserUpdateSchema = z
   })
   .refine((input) => Object.keys(input).length > 0, "At least one field is required.");
 
+/**
+ * Notebook whitelist model: a token either reaches the whole workspace
+ * (unrestricted) or exactly the whitelisted notebook subtrees. One access
+ * level — read-only or read/write — applies to the whole whitelist.
+ */
+export const TokenNotebookAccessSchema = z.object({
+  notebookId: z.string().trim().min(1).max(120),
+  read: z.boolean(),
+  write: z.boolean(),
+});
+
+export type TokenNotebookAccess = z.infer<typeof TokenNotebookAccessSchema>;
+
+export const TokenNotebookAccessListSchema = z
+  .array(TokenNotebookAccessSchema)
+  .max(200)
+  .refine(
+    (entries) => new Set(entries.map((entry) => entry.notebookId)).size === entries.length,
+    "notebookId must be unique within notebookAccess.",
+  );
+
+/** The single access level applied to a token's whole notebook whitelist. */
+export const TokenNotebookAccessLevelSchema = z.enum(["read", "write"]);
+
+export type TokenNotebookAccessLevel = z.infer<typeof TokenNotebookAccessLevelSchema>;
+
 export const ApiTokenCreateSchema = z.object({
   name: z.string().trim().min(1).max(80),
   scopes: z.array(z.string().trim().min(1).max(80)).min(1).max(32),
   expiresAt: z.string().datetime().nullable().optional(),
+  /**
+   * Omitted = new tokens default to no access (an empty whitelist). An array
+   * (possibly empty) = set that whitelist. `null` = explicitly create an
+   * unrestricted token (whole workspace), matching the editor's "full access"
+   * and "read-only" choices.
+   */
+  notebookAccess: TokenNotebookAccessListSchema.nullable().optional(),
+  notebookAccessLevel: TokenNotebookAccessLevelSchema.optional(),
 });
+
+export const ApiTokenUpdateSchema = z
+  .object({
+    name: z.string().trim().min(1).max(80).optional(),
+    scopes: z.array(z.string().trim().min(1).max(80)).min(1).max(32).optional(),
+    expiresAt: z.string().datetime().nullable().optional(),
+    /**
+     * Omitted = keep the stored whitelist; an array (possibly empty) = set
+     * it; null = remove the notebook restriction entirely.
+     */
+    notebookAccess: TokenNotebookAccessListSchema.nullable().optional(),
+    notebookAccessLevel: TokenNotebookAccessLevelSchema.optional(),
+  })
+  .refine((input) => Object.keys(input).length > 0, "At least one field is required.");
 
 export const TagRenameSchema = z.object({
   name: z.string().trim().min(1).max(80),
@@ -555,6 +605,16 @@ export const MemoShareUpdateSchema = z.object({
 });
 export const NotebookShareUpdateSchema = SharePasswordUpdateSchema;
 
+export const InternalSharePermissionSchema = z.literal("read");
+
+export const InternalShareCreateSchema = z.object({
+  userId: z.string().trim().min(1).max(128).optional(),
+  username: z.string().trim().min(1).max(128).optional(),
+  permission: InternalSharePermissionSchema.optional().default("read"),
+}).refine((input) => Boolean(input.userId || input.username), {
+  message: "Either userId or username is required.",
+});
+
 export const NoteBodyFontUpdateSchema = z.object({
   bodyFont: z.enum(PUBLISHED_NOTE_BODY_FONTS).nullable(),
 });
@@ -581,6 +641,8 @@ export const NoteProseUpdateSchema = z.object({
     light: noteProseCustomColorSetSchema,
     dark: noteProseCustomColorSetSchema,
   }).nullable().optional(),
+  codeCollapseStyle: z.enum(NOTE_PROSE_CODE_COLLAPSE_STYLES).nullable().optional(),
+  codeCollapseMinLines: z.union([z.literal(0), z.literal(4), z.literal(8), z.literal(12)]).nullable().optional(),
 }).refine((input) => Object.values(input).some((value) => value !== undefined), {
   message: "At least one field is required.",
 });
@@ -663,6 +725,7 @@ export type ChangePasswordInput = z.infer<typeof ChangePasswordSchema>;
 export type UserCreateInput = z.infer<typeof UserCreateSchema>;
 export type UserUpdateInput = z.infer<typeof UserUpdateSchema>;
 export type ApiTokenCreateInput = z.infer<typeof ApiTokenCreateSchema>;
+export type ApiTokenUpdateInput = z.infer<typeof ApiTokenUpdateSchema>;
 export type TagRenameInput = z.infer<typeof TagRenameSchema>;
 export type ResourceUpdateInput = z.infer<typeof ResourceUpdateSchema>;
 export type ObjectStorageSettingsUpdateInput = z.infer<typeof ObjectStorageSettingsUpdateSchema>;
@@ -680,6 +743,7 @@ export type AiTagSuggestionsRequestInput = z.infer<typeof AiTagSuggestionsReques
 export type AiPromptTemplateCreateInput = z.input<typeof AiPromptTemplateCreateSchema>;
 export type AiPromptTemplateUpdateInput = z.infer<typeof AiPromptTemplateUpdateSchema>;
 export type MemoShareUpdateInput = z.infer<typeof MemoShareUpdateSchema>;
+export type InternalShareCreateInput = z.input<typeof InternalShareCreateSchema>;
 export type PublicShareUnlockInput = z.infer<typeof PublicShareUnlockSchema>;
 export type TableFormUpdateInput = z.infer<typeof TableFormUpdateSchema>;
 export type PublicTableFormSubmissionInput = z.infer<typeof PublicTableFormSubmissionSchema>;

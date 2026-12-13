@@ -3,11 +3,14 @@ import type { TiptapDoc } from "./content";
 import type { AiAction, AiPromptParameterKind, AiPromptResultMode } from "./ai-assistant";
 import type { DiagramKind, DiagramSummaryPreview } from "./diagram";
 import type { TableSummaryPreview } from "./table";
+import type { TokenNotebookAccess, TokenNotebookAccessLevel } from "./schemas";
 
-export type NoteCreateKind = DiagramKind | "infographic" | "table" | "poster";
+export type NoteCreateKind = DiagramKind | "infographic" | "table" | "poster" | "whiteboard";
 
 export type Notebook = {
   id: string;
+  /** Set by local notebook lists while creation is awaiting server acknowledgement. */
+  pendingCreation?: boolean;
   parentId: string | null;
   name: string;
   slug: string | null;
@@ -37,8 +40,10 @@ export type MemoSummary = {
   tablePreview?: TableSummaryPreview;
   infographic?: boolean;
   poster?: boolean;
+  whiteboard?: boolean;
   videoNote?: boolean;
   tags: string[];
+  connectorProviders?: string[];
   isPinned: boolean;
   isArchived: boolean;
   isDeleted: boolean;
@@ -53,6 +58,7 @@ export type MemoDetail = MemoSummary & {
   contentMarkdown: string;
   contentText: string;
   contentHash: string;
+  sharedTableRevision?: number | null;
   sourceMemoIds: string[];
   mergeSourceCount: number;
   mergedIntoMemoId: string | null;
@@ -128,6 +134,7 @@ export type MemoEditSession = {
   memoId: string;
   baseRevision: number;
   baseContentHash: string;
+  sharedTable?: boolean;
   expiresAt: string;
 };
 
@@ -299,6 +306,14 @@ export type ApiToken = {
   name: string;
   token: string | null;
   scopes: string[];
+  /**
+   * Per-notebook read/write grants. `null` (the default, and every token
+   * created before this field existed) means the token is not restricted to
+   * specific notebooks and keeps reaching the whole workspace.
+   */
+  notebookAccess: TokenNotebookAccess[] | null;
+  /** The single access level applied to the whole whitelist. */
+  notebookAccessLevel: TokenNotebookAccessLevel;
   lastUsedAt: string | null;
   expiresAt: string | null;
   isRevoked: boolean;
@@ -392,6 +407,68 @@ export type LoginDeviceSession = {
   createdAt: string;
   lastSeenAt: string;
   expiresAt: string;
+};
+
+export type InternalSharePermission = "read";
+
+export type InternalShareRecipient = {
+  id: string;
+  username: string;
+  displayName: string | null;
+};
+
+export type InternalMemoShare = {
+  id: string;
+  memoId: string;
+  targetUserId: string;
+  targetUsername: string;
+  targetDisplayName: string | null;
+  permission: InternalSharePermission;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type InternalNotebookShare = {
+  id: string;
+  notebookId: string;
+  targetUserId: string;
+  targetUsername: string;
+  targetDisplayName: string | null;
+  permission: InternalSharePermission;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type SharedWithMeOwner = {
+  id: string;
+  username: string;
+  displayName: string | null;
+};
+
+export type SharedWithMeNotebook = {
+  id: string;
+  name: string;
+  parentId: string | null;
+  rootSharedNotebookId: string;
+  owner: SharedWithMeOwner;
+  sharedAt: string;
+  permission: InternalSharePermission;
+};
+
+export type SharedWithMeMemoSummary = MemoSummary & {
+  owner: SharedWithMeOwner;
+  notebookName: string | null;
+  shareSource: "memo" | "notebook";
+  sharedAt: string;
+  permission: InternalSharePermission;
+};
+
+export type SharedWithMeMemoDetail = MemoDetail & {
+  owner: SharedWithMeOwner;
+  notebookName: string | null;
+  shareSource: "memo" | "notebook";
+  sharedAt: string;
+  permission: InternalSharePermission;
 };
 
 export type ApiError = {
